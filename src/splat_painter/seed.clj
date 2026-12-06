@@ -1296,7 +1296,7 @@
     (max s (min 1.0 (max 0.0 (/ (- p0 0.10) 0.35))))))
 
 
-(defn- stroke-segments
+(defn- stroke-segments*
   "Emit one seed's splat segments — THE SHARED BRUSH-STROKE SPEC the GPU generation
    shader mirrors. A base seed (lvl 0) is a single full-alpha fill splat. A fine seed
    TRACES A BRUSH STROKE: `segs` segments stepped along the orientation field
@@ -1313,7 +1313,8 @@
    edge strokes alternate the two sides' colours as centres jittered across the
    contour — a bright/dark bead necklace along every silhouette).
    Returns [[x y size D sn tn alpha theta coherence hb hx hy]…]."
-  [nf dmap lvl x y ssz D sn tn dirsign curvature stroke hd wd segs stepf bendf hb traw sgate blur-px iw ih lth melt mkind gainv blurd-px bph sideo selong]
+  [nf dmap lvl {:keys [x y ssz D sn tn dirsign curvature stroke hd wd segs stepf bendf hb
+                      traw sgate blur-px iw ih lth melt mkind gainv blurd-px bph sideo selong]}]
   (if (zero? (long lvl))
     (let [[th coh] (sample-fields nf x y)]
       ;; melted bokeh daubs ROUND OFF (coherence → 0 kills the elongation and pulls
@@ -1596,6 +1597,26 @@
                          pre-records)]
           [rows reason])))))
 
+;; Front door for stroke-segments*: the per-seed parameters arrive as ONE options
+;; map (both production call sites in emit-levels and band-paint-per-candidate).
+;; The pre-map POSITIONAL spelling — x y ssz D sn tn dirsign curvature stroke hd
+;; wd segs stepf bendf hb traw sgate blur-px iw ih lth melt mkind gainv blurd-px
+;; bph sideo selong, in that order after `lvl` — is still accepted (count-checked)
+;; so the var-quote tests in seed_test keep working unchanged. Anything else is a
+;; programming error, said plainly.
+(defn- stroke-segments
+  [nf dmap lvl & args]
+  (stroke-segments* nf dmap lvl
+                    (cond
+                      (map? (first args)) (first args)
+                      (= 28 (count args)) (zipmap (map keyword '[x y ssz D sn tn dirsign curvature
+                                                                 stroke hd wd segs stepf bendf hb traw
+                                                                 sgate blur-px iw ih lth melt mkind gainv
+                                                                 blurd-px bph sideo selong])
+                                                  args)
+                      :else (throw (ex-info "stroke-segments: pass one options map, or exactly the 28 positional parameters"
+                                            {:positional-count (count args)})))))
+
 (defn- stub-glaze
   "Judge a traced chain by WHY it stopped, not how long it got. A feature-following
    stroke that ended at a corner or where its ridge died is a COMPLETE short stroke
@@ -1666,13 +1687,14 @@
                                                         (wavelet/sharp-at dmap cx cy))
                              [rows _] (stroke-segments
                                        nf dmap band-lvl
-                                       (max 0.0 (min hd cx)) (max 0.0 (min wd cy))
-                                       cssz D 0.0 tn ds 0.5 2.0 hd wd
-                                       max-segs stepf 0.0 0.0
-                                       traw sgate blur-px W H
-                                       band-th 0.0 :edge gain blurd-px
-                                       (hash01 (+ (* i 67) band-lvl) 0 53)
-                                       (double band-sideo) (double band-se))]
+                                       {:x (max 0.0 (min hd cx)) :y (max 0.0 (min wd cy))
+                                        :ssz cssz :D D :sn 0.0 :tn tn :dirsign ds :curvature 0.5
+                                        :stroke 2.0 :hd hd :wd wd :segs max-segs :stepf stepf
+                                        :bendf 0.0 :hb 0.0 :traw traw :sgate sgate :blur-px blur-px
+                                        :iw W :ih H :lth band-th :melt 0.0 :mkind :edge :gainv gain
+                                        :blurd-px blurd-px
+                                        :bph (hash01 (+ (* i 67) band-lvl) 0 53)
+                                        :sideo (double band-sideo) :selong (double band-se)})]
                          (recur (inc i) (+ acc (count rows))))))))]
     (/ (double total) (double probes))))
 
@@ -1889,23 +1911,25 @@
                                                 (if (== (long lvl) 1) 0.9 0.75)))
                                       []
                                       (let [[rows reason] (stroke-segments nf dmap lvl
-                                                       (max 0.0 (min hd x2)) (max 0.0 (min wd y2))
-                                                       cssz
-                                                       D 0.0 tn ds curvature stroke hd wd
-                                                       segs stepf bendf
-                                                       (if (<= (long lvl) 1) 1.0 0.0)
-                                                         ;; fine colour rawness follows the LOCAL FINE-DETAIL
-                                                         ;; DENSITY (:sharp) — in a crowded region a single
-                                                         ;; raw sample is unreliable, so trust the region more.
-                                                         ;; Keyed on cssz, the PER-STROKE size, because that is
-                                                         ;; what the GS uses (ssz2); the level's nominal ssz put
-                                                         ;; the two paths in different buckets of the 1.5/3.5/8.0
-                                                         ;; ladder for the same stroke.
-                                                         (density-scaled-traw lvl (raw-floor lvl cssz)
-                                                                              (wavelet/sharp-at dmap cx cy))
-                                                       sgate blur-px iw ih th melt
-                                                       map-kind gain blurd-px (hash01 (+ (* i 67) lvl) j 53)
-                                                       (double sideo) (double selong))]
+                                                                                              {:x (max 0.0 (min hd x2)) :y (max 0.0 (min wd y2))
+                                                                                               :ssz cssz
+                                                                                               :D D :sn 0.0 :tn tn :dirsign ds
+                                                                                               :curvature curvature :stroke stroke :hd hd :wd wd
+                                                                                               :segs segs :stepf stepf :bendf bendf
+                                                                                               :hb (if (<= (long lvl) 1) 1.0 0.0)
+                                                                                                ;; fine colour rawness follows the LOCAL FINE-DETAIL
+                                                                                                ;; DENSITY (:sharp) — in a crowded region a single
+                                                                                                ;; raw sample is unreliable, so trust the region more.
+                                                                                                ;; Keyed on cssz, the PER-STROKE size, because that is
+                                                                                                ;; what the GS uses (ssz2); the level's nominal ssz put
+                                                                                                ;; the two paths in different buckets of the 1.5/3.5/8.0
+                                                                                                ;; ladder for the same stroke.
+                                                                                                :traw (density-scaled-traw lvl (raw-floor lvl cssz)
+                                                                                                                     (wavelet/sharp-at dmap cx cy))
+                                                                                                :sgate sgate :blur-px blur-px :iw iw :ih ih
+                                                                                                :lth th :melt melt :mkind map-kind :gainv gain
+                                                                                                :blurd-px blurd-px :bph (hash01 (+ (* i 67) lvl) j 53)
+                                                                                                :sideo (double sideo) :selong (double selong)})]
                                         (stub-glaze lvl reason rows)))]
                         (recur (inc j) (reduce conj! acc emitted))))))))))))
         (transient [])

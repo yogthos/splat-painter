@@ -9,11 +9,11 @@
  ;; backend (widgets, the app loop) and comes in transitively under glimmer-gl,
  ;; but is pinned here too since the app requires it directly.
  :deps {jolt-lang/glimmer-gl  {:git/url "https://github.com/jolt-lang/glimmer-gl.git"
-                               :git/tag "v0.1.1"
-                               :git/sha "ccace7b3b503634eded78a4f9633fb1100887ba2"}
+                               :git/tag "v0.1.7"
+                               :git/sha "8e74cdf6da29e9f2a9f093c07cbd45a307b5101c"}
         jolt-lang/glimmer-gtk {:git/url "https://github.com/jolt-lang/glimmer-gtk.git"
-                               :git/tag "v0.1.1"
-                               :git/sha "5d48f24ebb9e42bacd602aad177340cf4d623eed"}}
+                               :git/tag "v0.2.2"
+                               :git/sha "3d46afcd1f0c50d26483dd8e20f76cb3433602a6"}}
 
  ;; gdk-pixbuf decodes the input image (JPEG/PNG/...) into an in-memory pixel
  ;; buffer. OpenGL comes in transitively via glimmer-gl; GTK4/GLib via glimmer-gtk.

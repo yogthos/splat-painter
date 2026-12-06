@@ -826,7 +826,10 @@ void main(){
     (gl/gl-tex-parameter-i gl/GL-TEXTURE-2D gl/GL-TEXTURE-WRAP-T gl/GL-CLAMP-TO-EDGE)
     t))
 
-(defn- upload-rgba! [tex tw th ^"[D" ptr]
+;; `ptr` is the raw address jolt.ffi/alloc returns (a Long) — glimmer-gl's
+;; :pointer bindings take it as-is. Do NOT hint it as a double array: the
+;; checkcast fails on the Long (ClassCastException: Long cannot be cast to [D).
+(defn- upload-rgba! [tex tw th ptr]
   (gl/gl-bind-texture gl/GL-TEXTURE-2D tex)
   (gl/gl-tex-image-2d gl/GL-TEXTURE-2D 0 gl/GL-RGBA32F (int tw) (int th) 0
                       gl/GL-RGBA gl/GL-FLOAT ptr)
