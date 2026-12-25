@@ -108,10 +108,15 @@
 ;; GtkFileDialog's async callbacks are :collect-safe foreign-callables. GTK holds
 ;; only the raw pointer, so we must keep a Clojure reference alive or GC (triggered
 ;; by e.g. the save path's big pixel-buffer alloc) reclaims the trampoline mid-call
-;; and the callback faults on return — "invalid memory reference". One slot per
-;; dialog kind, overwritten on the next open (the prior callback has already run).
+;; and the callback faults on return — "invalid memory reference". Create each
+;; callback ONCE and never overwrite/free it: replacing it on the next Open Image
+;; could drop the trampoline while GTK still finishes with it (second-dialog bug).
+;; The dialog objects are likewise kept alive until the next open, never unref'd
+;; from inside their own async callback.
 (defonce ^:private open-cb-atom (atom nil))
 (defonce ^:private save-cb-atom (atom nil))
+(defonce ^:private open-dialog-atom (atom nil))
+(defonce ^:private save-dialog-atom (atom nil))
 
 ;; GtkFileDialog (GTK4 async file picker)
 (ffi/defcfn gtk-file-dialog-new        "gtk_file_dialog_new"        [] :pointer)
@@ -277,19 +282,22 @@
       (let [path (g-file-get-path gfile)]
         (g-object-unref gfile)
         (on-image-loaded path)))
-    (ffi/free errslot)
-    (g-object-unref dialog)))
+    (ffi/free errslot)))
 
 (defn- open-image-dialog! []
   (if-not @area-atom
     (reset! status-atom "window not ready yet")
     (let [root   (glx/gtk-widget-get-root @area-atom)
+          ;; release the previous dialog only now that its callback is long done
+          _      (when-let [old @open-dialog-atom] (g-object-unref old) (reset! open-dialog-atom nil))
           dialog (gtk-file-dialog-new)]
+      (reset! open-dialog-atom dialog)
       (gtk-file-dialog-set-title dialog "Open image")
-      (let [cb (ffi/foreign-callable
-                 (fn [src res _ud] (handle-open-result src res))
-                 [:pointer :pointer :pointer] :void :collect-safe)]
-        (reset! open-cb-atom cb)   ; retain past the async callback (see the atom's docstring)
+      (let [cb (or @open-cb-atom
+                   (reset! open-cb-atom
+                           (ffi/foreign-callable
+                             (fn [src res _ud] (handle-open-result src res))
+                             [:pointer :pointer :pointer] :void :collect-safe)))]
         (gtk-file-dialog-open dialog root ffi/null cb ffi/null)))))
 
 ;; save (offscreen render → glReadPixels → PNG)
@@ -374,8 +382,7 @@
         (when @area-atom
           (glx/make-current @area-atom)
           (save-render! @area-atom path))))
-    (ffi/free errslot)
-    (g-object-unref dialog)))
+    (ffi/free errslot)))
 
 (defn- checked?
   "A check box's new state as glimmer hands it over.
@@ -423,13 +430,16 @@
 
       :else
       (let [root   (glx/gtk-widget-get-root @area-atom)
+            _      (when-let [old @save-dialog-atom] (g-object-unref old) (reset! save-dialog-atom nil))
             dialog (gtk-file-dialog-new)]
+        (reset! save-dialog-atom dialog)
         (gtk-file-dialog-set-title dialog (str "Save " (clojure.string/upper-case ext)))
         (gtk-file-dialog-set-initial-name dialog (str "splats." ext))
-        (let [cb (ffi/foreign-callable
-                   (fn [src res _ud] (handle-save-result src res))
-                   [:pointer :pointer :pointer] :void :collect-safe)]
-          (reset! save-cb-atom cb) ; retain past the async callback (see the atom's docstring)
+        (let [cb (or @save-cb-atom
+                     (reset! save-cb-atom
+                             (ffi/foreign-callable
+                               (fn [src res _ud] (handle-save-result src res))
+                               [:pointer :pointer :pointer] :void :collect-safe)))]
           (gtk-file-dialog-save dialog root ffi/null cb ffi/null))))))
 
 ;; GL plumbing
