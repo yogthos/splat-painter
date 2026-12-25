@@ -58,9 +58,9 @@
 (defonce sharpen-atom  (r/atom 0.0))   ; final-output edge-gated unsharp on the composite; 0 = off
 ;; paint-texture experiment (render-time, quad shader only): pigment-like variance
 ;; WITHIN each stroke. All zero == the clean-gaussian render.
-(defonce tex-streak-atom (r/atom 0.18)) ; bristle tonal streaks along the drag
-(defonce tex-grain-atom  (r/atom 0.10)) ; canvas-tooth brightness+chroma mottle
-(defonce tex-edge-atom   (r/atom 0.25)) ; edge raggedness (contour breaks up)
+(defonce tex-streak-atom (r/atom 0.30)) ; bristle tonal streaks along the drag
+(defonce tex-grain-atom  (r/atom 0.16)) ; canvas-tooth brightness+chroma mottle
+(defonce tex-edge-atom   (r/atom 0.45)) ; edge raggedness (contour breaks up)
 (defonce status-atom   (r/atom "no image loaded — click Open Image…"))
 ;; what Save… writes. The chosen format only picks the dialog's default extension —
 ;; the EXTENSION of the path actually saved is what decides (see save-render!), so

@@ -87,7 +87,7 @@
         band?   (fn [s] (pos? (double (nth s 14))))
         ;; rows are 16-element vectors (idx 0-15) with lvl CONJ'd at index 16 above;
         ;; reading 15 (rcapf) misattributed every non-band segment
-        by-lvl  (frequencies (map (fn [s] (if (band? s) :band (long (nth s 16)))) segs))
+        by-lvl  (frequencies (map (fn [s] (if (band? s) :band (long (nth s (dec (count s)))))) segs))
         natural (fn [l] (Math/ceil (/ (double area) (* (double (:sp l)) (double (:sp l))))))
         pool    (fn [pred] (reduce + 0.0 (map natural (filter pred (remove :band (:levels lp))))))
         mid-pool  (pool (fn [l] (and (>= (long (:lvl l)) 2) (< (long (:lvl l)) broad-end))))

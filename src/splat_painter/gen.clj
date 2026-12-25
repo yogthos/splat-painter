@@ -267,16 +267,24 @@ vec2 fieldsAt(float x, float y){
 // `gain` damps the corrector (mirror seed): the SEED snap converges at 0.65;
 // liner-chain steps correct gently — a strong per-step lateral corrector fought
 // the direction momentum and scalloped thin traced lines into wobble.
-vec2 edgeSnap(float x, float y, float gain){
+vec2 edgeSnap(float x, float y, float gain, bool useFull){
   vec2 tc = fieldsAt(x, y);
   float nx = -sin(tc.x), ny = cos(tc.x);
   float h = 1.75;
-  float e0 = edgeAt(x, y);
-  float ep = edgeAt(x + nx*h, y + ny*h);
-  float em = edgeAt(x - nx*h, y - ny*h);
+  float e0 = useFull ? fullEdgeAt(x, y) : edgeAt(x, y);
+  float ep = useFull ? fullEdgeAt(x + nx*h, y + ny*h) : edgeAt(x + nx*h, y + ny*h);
+  float em = useFull ? fullEdgeAt(x - nx*h, y - ny*h) : edgeAt(x - nx*h, y - ny*h);
   if (max(e0, max(ep, em)) < 0.12) return vec2(x, y);
   float den = (em + ep) - 2.0*e0;
-  float d = (abs(den) < 1e-9) ? 0.0 : clamp((em - ep) / (2.0*den), -1.0, 1.0);
+  float num = em - ep;
+  // Only a CONCAVE fit (den < 0) has a peak at its vertex. On a convex shoulder
+  // the vertex is a minimum, and stepping to it pushed strokes AWAY from the
+  // ridge; climb toward the higher neighbour instead (symmetric valley stays).
+  float d;
+  if (den < -1e-9) d = clamp(num / (2.0*den), -1.0, 1.0);
+  else if (num < -1e-9) d = 1.0;
+  else if (num > 1e-9) d = -1.0;
+  else d = 0.0;
   return vec2(clamp(x + nx*h*d*gain, 0.0, float(u_H - 1)),
               clamp(y + ny*h*d*gain, 0.0, float(u_W - 1)));
 }
@@ -316,7 +324,7 @@ vec3 sampleRGB(sampler2D tex, float x, float y){   // W×H, 4-tap bilinear (mirr
 // `cohmul` rounds MELTED bokeh strokes off (coherence → 0 kills the elongation
 // and pulls the colour toward the smooth blur): an elongated needle on a soft
 // gradient always reads as a directional streak, however faithful its colour.
-void emitSplat(float px, float py, float hx, float hy, float csz, float D, float sn, float tn, float alpha, float hb, float traw, float tcap, float cohmul, float selong, float rcap){
+void emitSplat(float px, float py, float hx, float hy, float csz, float D, float sn, float tn, float alpha, float hb, float traw, float tcap, float cohmul, float selong, float rcap, float endf, float cdx, float cdy){
   vec2  tc    = fieldsAt(px, py);
   float theta = tc.x, coh0 = tc.y * cohmul;
   vec3  bilat = sampleRGB(u_blurTex, hx, hy);
@@ -343,8 +351,12 @@ void emitSplat(float px, float py, float hx, float hy, float csz, float D, float
   // selong > 0 REPLACES the coherence-derived elongation (mirror seed/splat-record):
   // the EDGE-BAND tier is BORN long-and-thin, so its across-edge sigma is a property
   // of the tier (csz/selong) rather than of whatever coherence happens to sit there.
-  float se  = (selong > 0.0) ? selong : sqrt(e);
-  float s0  = csz * (1.0 + u_variation * 0.5 * (2.0 * sn));
+  float se0 = (selong > 0.0) ? selong : sqrt(e);
+  // END ROUNDING (mirror seed/splat-record): ease elongation toward a circle at
+  // both chain ends, so a stroke caps like a brush instead of tapering to a point.
+  float se  = 1.0 + (se0 - 1.0) * clamp(endf, 0.0, 1.0);
+  // size jitter is applied at the seed/chain level (szf in main); sn drives temperature only
+  float s0  = csz;
   float sy  = s0 / se;
   // RIDGE CROP (mirror seed/splat-record): the long axis may not outrun the
   // feature. rcap is how far this segment's ridge stays alive along its tangent;
@@ -378,7 +390,10 @@ void emitSplat(float px, float py, float hx, float hy, float csz, float D, float
   // shader, which keys hardness on it (mirror of the :detail assoc in
   // seed/splat-field). NOT the per-stroke D: that is min(1, Detail*dv*2.2) and
   // pins to 1.0 for most splats, which makes the hardness term inert.
-  o_c = vec4(alpha, clamp(subjAbsAt(px, py), 0.0, 1.0), 0.0, 0.0);
+  // .z/.w = RIDGE CLIP VECTOR (centre -> ridge, image row,col px): the render
+  // shaders attenuate the wrong side of the ridge with it so a one-sided stroke
+  // stops at the boundary. (0,0) = no clip (on-ridge / non-boundary stroke).
+  o_c = vec4(alpha, clamp(subjAbsAt(px, py), 0.0, 1.0), cdx, cdy);
   EmitVertex();
   EndPrimitive();
 }
@@ -505,7 +520,7 @@ void main(){
   // silhouette as an opaque ghost cloud — past ~8px stdev the shrink strengthens.
   float ssz2 = ssz * szf * (1.0 - min(0.7, ((lvl == 0) ? 0.25 : (lvl <= 3) ? 0.45 : 0.1)
                                            * max(1.0, ssz * szf / 8.0)) * Ev);
-  float snoise = 0.0;
+  float snoise = sn0;   // per-stroke temperature (mirror seed)
   // tone jitter follows the PHYSICAL stroke scale (mirror seed): any small mark
   // keeps 15% regardless of which level painted it — full jitter on small
   // strokes beads contours into speckle.
@@ -536,7 +551,7 @@ void main(){
   // paint AVERAGED colour, mids halfway, fine layers fully specific
   float tcap = (lvl <= 1) ? 0.60 : (ssz2 < 3.5) ? 1.0 : (ssz2 < 8.0) ? 0.7 : 0.35;
   if (lvl == 0) {                                 // base fill: one full-alpha splat
-    emitSplat(x2, y2, x2, y2, ssz2, D, snoise, tnoise, 1.0, hb, traw, tcap, 1.0 - melt, 0.0, 0.0);
+    emitSplat(x2, y2, x2, y2, ssz2, D, snoise, tnoise, 1.0, hb, traw, tcap, 1.0 - melt, 0.0, 0.0, 1.0, 0.0, 0.0);
     return;
   }
 
@@ -556,7 +571,8 @@ void main(){
   // colour samples the PRE-snap position (one side of the edge); geometry snaps.
   // On-ridge colour is the sides' mix and paints silhouettes as drawn outlines.
   float cpx = x2, cpy = y2;
-  if (snapE) { vec2 sp2 = edgeSnap(x2, y2, 0.65); x2 = sp2.x; y2 = sp2.y; }
+  if (snapE) { vec2 sp2 = edgeSnap(x2, y2, 0.65, liner); x2 = sp2.x; y2 = sp2.y; }
+  vec2 ridgeHead = vec2(x2, y2);
   // EDGE-BAND tier (mirror seed/stroke-segments): selong > 0 marks the overlay slot.
   float selong = u_selong[k];
   bool  band   = selong > 0.0;
@@ -619,6 +635,11 @@ void main(){
   float soff = band ? u_sideo[k] * (0.6 + 2.55 * bph * bph) : u_sideo[k];
   vec2 so0 = sideOffset(x2, y2, side, soff * ssz2);
   x2 = so0.x; y2 = so0.y;
+  // ridge clip vector (centre -> ridge) for the render shader's side clip; only a
+  // LIVE ridge earns a clip plane (a band seed that found no edge within the snap
+  // probe is offset from its own start, not from a boundary).
+  bool headLive = fullEdgeAt(ridgeHead.x, ridgeHead.y) >= 0.12;
+  vec2 headClip = headLive ? (ridgeHead - so0) : vec2(0.0);
   // side sign in the stroke's MOTION frame (mirror seed): stays consistent
   // through field sign flips that would wobble a per-step theta resample
   float sidem = side * dirsign;
@@ -691,6 +712,7 @@ void main(){
   int finalLen = 0;
   for (int phase = 0; phase < 2; phase++) {
     px = x2; py = y2; dxp = 0.0; dyp = 0.0; fade = 1.0;
+    vec2 segClip = headClip;
     int emitted = 0;
     for (int q = 0; q < SEGS; q++) {
       if (q >= segs) break;                       // per-level SEGS cap (mirror seed kmax = segs-1)
@@ -720,7 +742,7 @@ void main(){
       if (q > 0) {
         if (chroma) fade = 0.0;                   // detail tiers: only the chroma backstop
         else if (!detail) {
-          if (dmx > 0.18) fade = 0.0; else if (dmx > 0.22) fade *= 0.4;   // broad two-tier dry-out
+          if (dmx > 0.22) fade = 0.0; else if (dmx > 0.18) fade *= 0.4;   // broad two-tier dry-out
         }
       }
       // LINE-HOLD stays — the one non-geometric stop (mirror seed): a liner that walked
@@ -739,6 +761,8 @@ void main(){
       // (finalLen), so a corner-broken stroke still gets a full head->tail profile.
       if (phase == 1) {
         float tt = float(q) / float(max(1, finalLen - 1));
+        // END ROUNDING (mirror seed): full elongation in the body, circle at both ends
+        float endf = smoothstep(0.0, 0.25, tt) * smoothstep(0.0, 0.25, 1.0 - tt);
         float body = (liner ? clamp((ev - 0.25) / 0.45, 0.0, 1.0) : (0.4 + 0.6 * sgate))
                    * (softRamp ? 0.35 : 1.0);   // SOFT RAMP: a gradient has no meeting line
         float lal2 = lal + max(0.0, 0.9 - lal) * body;
@@ -746,8 +770,11 @@ void main(){
                          : 0.55 + 0.45 * smoothstep(0.0, 0.18, tt);
         float ha = liner ? 0.75 + 0.25 * smoothstep(0.0, 0.15, tt)
                          : 0.5  + 0.5  * smoothstep(0.0, 0.15, tt);
-        float sz = ssz2 * (1.0 - 0.45 * tt * sqrt(tt)) * hw;
-        float al = lal2 * fade * (1.0 - 0.65 * tt * tt) * ha;
+        // PRESSURE (mirror seed): per-stroke pressure curve, varied by the bend phase
+        float tailw = 0.30 + 0.30 * bph;
+        float taila = 0.50 + 0.30 * bph;
+        float sz = ssz2 * (1.0 - tailw * tt * sqrt(tt)) * hw;
+        float al = lal2 * fade * (1.0 - taila * tt * tt) * ha;
         // DETAIL tiers RE-LOAD colour each segment (wsl=1): one brush-load per stroke is
         // right for a gestural mark, but at detail scale (~8px span) it drags the head's
         // colour onto the next feature (nostril/philtrum/lip line 3-5px apart on a face).
@@ -762,7 +789,8 @@ void main(){
         emitSplat(px, py, cpx + bax*(wsl < 1.0 ? 1.0 : 0.0) + wsl*(px - cpx),
                         cpy + bay*(wsl < 1.0 ? 1.0 : 0.0) + wsl*(py - cpy),
                   sz, D, snoise, tnoise, al, hb, traw, tcap, 1.0 - melt, selong,
-                  detail ? edgeRun(px, py, dx0, dy0, 2.0 * sz * 3.0) : 0.0);
+                  detail ? edgeRun(px, py, dx0, dy0, 2.0 * sz * 3.0) : 0.0,
+                  endf, segClip.x, segClip.y);
       }
       emitted++;
       // bend gated by coherence, physical size AND the wavelet edge map (mirror seed);
@@ -783,11 +811,14 @@ void main(){
       float L = ssz2 * stepf;
       px = clamp(px + L*dx, 0.0, float(u_H - 1));
       py = clamp(py + L*dy, 0.0, float(u_W - 1));
-      if (snapE) { vec2 sp3 = edgeSnap(px, py, liner ? 0.85 : 0.65); px = sp3.x; py = sp3.y; }
+      if (snapE) { vec2 sp3 = edgeSnap(px, py, liner ? 0.85 : 0.65, liner); px = sp3.x; py = sp3.y; }
+      vec2 ridgeNext = vec2(px, py);
       if (side != 0.0) {
         px = clamp(px + sidem * soff * ssz2 * (-dy), 0.0, float(u_H - 1));
         py = clamp(py + sidem * soff * ssz2 * ( dx), 0.0, float(u_W - 1));
       }
+      bool nextLive = fullEdgeAt(ridgeNext.x, ridgeNext.y) >= 0.12;
+      segClip = nextLive ? (ridgeNext - vec2(px, py)) : vec2(0.0);
       dxp = dx; dyp = dy;
     }
     if (phase == 0) finalLen = emitted;
@@ -950,7 +981,8 @@ void main(){
                 {:mean [mx my] :cov [c00 c01 c01 c11]
                  :color [(nth fl (+ b 5)) (nth fl (+ b 6)) (nth fl (+ b 7))]
                  :alpha (nth fl (+ b 8))
-                 :detail (nth fl (+ b 9))}))
+                 :detail (nth fl (+ b 9))
+                 :clip [(nth fl (+ b 10)) (nth fl (+ b 11))]}))
             (range n)))))
 
 (defn- run-gen!

@@ -45,6 +45,14 @@ fully covers the image to ensure there are no gaps by construction. Then, each f
 adds progressive details where its scale-matched detail map says so.
 The broad tiers subdivide, while medium layers overlap and mix. Fine seeds trace brush strokes along the edge tangent as chains of tapered gaussian segments. Ridge-snapping keeps each stroke's colour on its own side of the edge, so it fades out like a drying brush. Mid levels make short translucent glazes, and the finest levels are impasto liner strokes, long thin lines a couple of pixels wide that follow contours from the orientation field.
 
+Strokes are modelled as pressure-driven brush marks: each chain tapers in size and
+alpha along its own pressure curve, rounds off at both ends instead of ending in
+points, and carries a ridge clip plane so a one-sided stroke stops at the silhouette
+instead of feathering its paint across it. The render shader adds continuous
+stroke-aligned bristle streaks, canvas tooth and pressure-dependent ragged edges
+(drier, lower-alpha tails break up more), all seeded in image space so the texture
+lines up across overlapping segments of the same stroke.
+
 ## Run
 
 ```sh
@@ -233,7 +241,8 @@ second radius, no rotate), a rotated one is `translate()rotate()` rather than a
 `rotate()` that repeats the centre three times, and numbers drop their leading zero.
 That is about 10% before any splat is pruned.
 
-An export is the painting's GEOMETRY and COLOUR. Lift and Brightness come along —
+An export is the painting's GEOMETRY and COLOUR (the per-stroke ridge clip that stops a
+one-sided stroke at a silhouette is not reproduced). Lift and Brightness come along —
 both are per-channel point operations on the composite, so they are exactly one
 `feComponentTransfer` gamma and one linear over the whole picture, which costs one
 offscreen surface rather than one per element. Sharpen and Antialias do not: both gate

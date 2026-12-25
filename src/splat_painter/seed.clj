@@ -1189,30 +1189,57 @@
 ;; on a clean checkout fails to resolve them (a warm ~/.jolt/aot-cache hides it).
 (declare sample-fields sample-arr emit-levels)
 
+(defn- efull-at
+  "Nearest sample of the FULL-RES edge map (structure/full-edge). Nearest, not
+   bilinear: the whole point of this map is that it is not smoothed, and a
+   bilinear tap would put a 2px blur back on top of it."
+  [ef x y]
+  (let [H (long (:h ef)) W (long (:w ef))
+        ^doubles e (:edge ef)
+        r (max 0 (min (dec H) (long (Math/round (double x)))))
+        c (max 0 (min (dec W) (long (Math/round (double y)))))]
+    (aget e (+ (* r W) c))))
+
 (defn- edge-snap
   "Move a fine-stroke position onto the local EDGE RIDGE: sample edge strength at
    p and at ±h across the local tangent, fit a parabola, step to its peak (clamped
    to ±h). Seeds scatter across a thin line by the placement noise; without the
    snap each stroke traces PARALLEL to the line at its own offset and a crisp
    1px line renders as a wobbly multi-strand braid.
+
+   The quadratic is only a valid peak fit where the profile is CONCAVE (den < 0).
+   On the convex shoulder of an edge (or a flat/linear stretch) the parabola's
+   vertex is a MINIMUM: stepping to it moved the seed AWAY from the ridge by up to
+   h·gain, pushing small detail strokes off their feature and across boundaries.
+   A non-concave fit climbs toward the larger neighbour instead (a symmetric valley,
+   such as the centre of a thin dark line, stays put).
+
    `gain` damps the corrector: the edge map is texel-quantized, so the full
    parabola step jitters. The SEED snap uses 0.65 (one-shot converge onto the
    ridge); liner-chain STEPS use 0.85 — a strong per-step corrector keeps a
-   traced contour glued to its ridge instead of drifting parallel into a braid."
-  [dmap nf x y h hd wd gain]
-  (let [[th _] (sample-fields nf x y)
-        nx (- (Math/sin th)) ny (Math/cos th)
-        e0 (wavelet/edge-at dmap x y)
-        ep (wavelet/edge-at dmap (+ x (* nx h)) (+ y (* ny h)))
-        em (wavelet/edge-at dmap (- x (* nx h)) (- y (* ny h)))]
-    (if (< (max e0 ep em) 0.12)
-      [x y]
-      (let [den (- (+ em ep) (* 2.0 e0))
-            d   (if (< (Math/abs den) 1e-9)
-                  0.0
-                  (max -1.0 (min 1.0 (/ (- em ep) (* 2.0 den)))))]
-        [(max 0.0 (min hd (+ x (* nx h d gain))))
-         (max 0.0 (min wd (+ y (* ny h d gain))))]))))
+   traced contour glued to its ridge instead of drifting parallel into a braid.
+   When `ef` (the full-resolution edge map) is supplied, liner-scale snaps read
+   it instead of the smoothed placement-map `:edge` channel, so a 1-3px feature's
+   ridge is where the feature is, not where a 768px/box-blurred map put it."
+  ([dmap nf x y h hd wd gain] (edge-snap dmap nf x y h hd wd gain nil))
+  ([dmap nf x y h hd wd gain ef]
+   (let [[th _] (sample-fields nf x y)
+         nx (- (Math/sin th)) ny (Math/cos th)
+         edge (fn [px py] (if ef (efull-at ef px py) (wavelet/edge-at dmap px py)))
+         e0 (edge x y)
+         ep (edge (+ x (* nx h)) (+ y (* ny h)))
+         em (edge (- x (* nx h)) (- y (* ny h)))]
+     (if (< (max e0 ep em) 0.12)
+       [x y]
+       (let [den (- (+ em ep) (* 2.0 e0))
+             num (- em ep)
+             d   (cond
+                   (< den -1e-9) (max -1.0 (min 1.0 (/ num (* 2.0 den))))
+                   (< num -1e-9) 1.0      ; convex shoulder: climb toward the higher side
+                   (> num 1e-9)  -1.0
+                   :else         0.0)]
+         [(max 0.0 (min hd (+ x (* nx h d gain))))
+          (max 0.0 (min wd (+ y (* ny h d gain))))])))))
 
 (defn- map-at
   "Sample the placement map matched to a level's scale."
@@ -1227,17 +1254,6 @@
     :else           (wavelet/detail-at dmap x y)))
 
 (def ^:private run-taps 8)         ; probe budget each way; beyond ~2σ nothing is cropped anyway
-
-(defn- efull-at
-  "Nearest sample of the FULL-RES edge map (structure/full-edge). Nearest, not
-   bilinear: the whole point of this map is that it is not smoothed, and a
-   bilinear tap would put a 2px blur back on top of it."
-  [ef x y]
-  (let [H (long (:h ef)) W (long (:w ef))
-        ^doubles e (:edge ef)
-        r (max 0 (min (dec H) (long (Math/round (double x)))))
-        c (max 0 (min (dec W) (long (Math/round (double y)))))]
-    (aget e (+ (* r W) c))))
 
 (defn- edge-run
   "Distance (px) the ridge stays alive from (x,y) along ±(dx,dy), capped at
@@ -1312,7 +1328,9 @@
    point: ONE STROKE = ONE BRUSH-LOAD OF PAINT (per-segment colour sampling made
    edge strokes alternate the two sides' colours as centres jittered across the
    contour — a bright/dark bead necklace along every silhouette).
-   Returns [[x y size D sn tn alpha theta coherence hb hx hy]…]."
+   Returns [rows reason]; each row carries
+   [x y size D sn tn alpha theta coherence hb hx hy traw tcap selong rcap
+    endf clip-dx clip-dy] for splat-field."
   [nf dmap lvl {:keys [x y ssz D sn tn dirsign curvature stroke hd wd segs stepf bendf hb
                       traw sgate blur-px iw ih lth melt mkind gainv blurd-px bph sideo selong]}]
   (if (zero? (long lvl))
@@ -1322,10 +1340,19 @@
       ;; always reads as a directional streak, however faithful its colour.
       ;; base tier returns the SAME [rows reason] shape as the traced branch — a bare
       ;; row vector here made the call site read one row as the whole row list.
-      [[[x y ssz D sn tn 1.0 th (* coh (- 1.0 (double melt))) hb x y traw (spec-cap lvl ssz) 0.0 0.0]] :base])
+      [[[x y ssz D sn tn 1.0 th (* coh (- 1.0 (double melt))) hb x y traw (spec-cap lvl ssz) 0.0 0.0 1.0 0.0 0.0]] :base])
     (let [          ;; the BAND tier is opaque by ROLE, like the coverage tiers: it exists
                     ;; to COVER the outward bleed, and a glaze alpha there just averages
                     ;; the bleed back in at the exact spot it is meant to replace.
+                    efull (:efull dmap)
+                    ;; a ridge only earns a clip plane when it sits on a LIVE edge; a
+                    ;; band seed that found no edge within the snap probe is offset from
+                    ;; its own starting point, not a boundary, and clipping there would
+                    ;; cut the stroke in half for no reason.
+                    ridge-live? (fn [rx ry]
+                                  (if efull
+                                    (>= (efull-at efull rx ry) 0.12)
+                                    (>= (wavelet/edge-at dmap rx ry) 0.12)))
                     lal  (if (pos? (double selong)) 1.0 (level-alpha lvl ssz))
           ;; fine strokes snap onto the edge ridge at the seed and after every step
           ;; (predictor: tangent step; corrector: ridge snap) — the stroke GLUES to
@@ -1392,7 +1419,8 @@
           disp h1
           rp (:rp r1) gp (:gp r1) bp (:bp r1)
           rm (:rm r1) gm (:gm r1) bm (:bm r1)
-          [x y] (if snap? (edge-snap dmap nf x y 1.75 hd wd 0.65) [x y])
+          [x y] (if snap? (edge-snap dmap nf x y 1.75 hd wd 0.65 (when liner? efull)) [x y])
+          ridge-x x ridge-y y
           ;; IMPASTO meeting line: bodied liner strokes keep to THEIR side of the ridge.
           ;; Suppressed on a SOFT RAMP (side=0, no geometric backoff) — a gradient has no
           ;; meeting line to draw; thin-line/crisp edges keep today's displacement sign.
@@ -1430,6 +1458,11 @@
                        [(max 0.0 (min hd (+ ox (* (double side) soff ssz snx))))
                         (max 0.0 (min wd (+ oy (* (double side) soff ssz sny))))])))
           [x y] (offset x y)
+          ;; RIDGE CLIP VECTOR: centre -> ridge, in image (row,col) px. Carried
+          ;; through to the render shader (texel 3i+2 .zw) so a one-sided stroke
+          ;; stops at the ridge instead of feathering its colour across the boundary.
+          rdx (if (ridge-live? ridge-x ridge-y) (- (double ridge-x) (double x)) 0.0)
+          rdy (if (ridge-live? ridge-x ridge-y) (- (double ridge-y) (double y)) 0.0)
           ;; the side sign relative to the stroke's MOTION frame: at the head the
           ;; motion perpendicular is dirsign·(field normal), so side·dirsign along
           ;; (−dy,dx) reproduces the head offset — and stays consistent through
@@ -1473,7 +1506,7 @@
       ;; the FINALIZE block after it need it (wsl). It used to be bound inside
       ;; the loop body only, so the finalize reference resolved to nothing.
       (let [detail? (>= (long lvl) 2)
-            traced (loop [k 0 px (double x) py (double y) dxp 0.0 dyp 0.0 fade 1.0 acc []]
+            traced (loop [k 0 px (double x) py (double y) cdx rdx cdy rdy dxp 0.0 dyp 0.0 fade 1.0 acc []]
                      (if (> k kmax)
                        [acc :cap]
                        (let [[th coh] (sample-fields nf px py)
@@ -1509,8 +1542,8 @@
                                  fade (cond (not (pos? k)) fade
                                             chroma? 0.0
                                             detail? fade
-                                            (> dmx 0.18) 0.0
-                                            (> dmx 0.22) (* fade 0.4)
+                                            (> dmx 0.22) 0.0
+                                            (> dmx 0.18) (* fade 0.4)
                                             :else fade)
                                  ;; LINE-HOLD stays — the one non-geometric stop. A liner that
                                  ;; walked off ITS OWN placement map has left the feature, so
@@ -1534,7 +1567,7 @@
                                      ;; taper is finalized after the loop against the ACTUAL
                                      ;; traced length, so a corner-broken stroke still gets a
                                      ;; full head->tail profile instead of a truncated one.
-                                     pre [k px py D sn tn th (* coh (- 1.0 (double melt))) hb body lal2 fade]
+                                     pre [k px py D sn tn th (* coh (- 1.0 (double melt))) hb body lal2 fade cdx cdy]
                                      bend (* (double curvature) 0.9 (double bendf)
                                              (min 1.0 (max 0.0 (/ (- (double ssz) 2.5) 2.5)))
                                              (- 1.0 (* 0.7 coh))
@@ -1555,12 +1588,16 @@
                                      L  (* ssz (double stepf))
                                      nx0 (max 0.0 (min hd (+ px (* L dx))))
                                      ny0 (max 0.0 (min wd (+ py (* L dy))))
-                                     [nx1 ny1] (if snap? (edge-snap dmap nf nx0 ny0 1.75 hd wd sgain) [nx0 ny0])
+                                     [nx1 ny1] (if snap? (edge-snap dmap nf nx0 ny0 1.75 hd wd sgain (when liner? efull)) [nx0 ny0])
                                      [nx2 ny2] (if (zero? (double side))
                                                  [nx1 ny1]
                                                  [(max 0.0 (min hd (+ nx1 (* sidem soff ssz (- dy)))))
-                                                  (max 0.0 (min wd (+ ny1 (* sidem soff ssz dx))))])]
-                                 (recur (inc k) nx2 ny2 dx dy fade (conj acc pre)))))))))]
+                                                  (max 0.0 (min wd (+ ny1 (* sidem soff ssz dx))))])
+                                     live? (ridge-live? nx1 ny1)
+                                     nclip-x (if live? (- (double nx1) (double nx2)) 0.0)
+                                     nclip-y (if live? (- (double ny1) (double ny2)) 0.0)]
+                                 (recur (inc k) nx2 ny2 nclip-x nclip-y
+                                        dx dy fade (conj acc pre)))))))))]
         ;; FINALIZE: taper follows the ACTUAL traced length. A stroke that stopped at a corner
         ;; still gets a full head->tail profile (tt = k/(finalLen-1)), not the truncated profile
         ;; the old tt=k/kmax gave when geometry ended the chain early. (mirror gen two-phase.)
@@ -1568,14 +1605,25 @@
               n (count pre-records)
               denom (double (max 1 (dec n)))
               rows (mapv (fn [pr]
-                           (let [[k px py D0 sn0 tn0 th chb hb body lal2 fadep] pr
+                           (let [[k px py D0 sn0 tn0 th chb hb body lal2 fadep cdx cdy] pr
                                  tt (/ (double k) denom)
+                                 ;; END ROUNDING: ease the stroke's ellipse elongation
+                                 ;; toward a circle at both ends of the chain, so the tips
+                                 ;; read as rounded brush caps instead of pointed leaves.
+                                 ;; Full elongation in the body; 0 at tt=0 and tt=1.
+                                 endf (* (let [u (min 1.0 (/ tt 0.25)) s (* u u (- 3.0 (* 2.0 u)))] s)
+                                         (let [u (min 1.0 (/ (- 1.0 tt) 0.25)) s (* u u (- 3.0 (* 2.0 u)))] s))
                                  hw (let [u (min 1.0 (/ tt 0.18)) s (* u u (- 3.0 (* 2.0 u)))]
                                       (if liner? (+ 0.8 (* 0.2 s)) (+ 0.55 (* 0.45 s))))
                                  ha (let [u (min 1.0 (/ tt 0.15)) s (* u u (- 3.0 (* 2.0 u)))]
                                       (if liner? (+ 0.75 (* 0.25 s)) (+ 0.5 (* 0.5 s))))
-                                 sz (* ssz (- 1.0 (* 0.45 tt (Math/sqrt tt))) hw)
-                                 al (* lal2 fadep (- 1.0 (* 0.65 tt tt)) ha)
+                                 ;; PRESSURE: each stroke gets its own pressure curve
+                                 ;; (mean 0.45 width / 0.65 alpha tail shrink, modulated
+                                 ;; by the seed phase so strokes stay varied).
+                                 tailw (+ 0.30 (* 0.30 (double bph)))
+                                 taila (+ 0.50 (* 0.30 (double bph)))
+                                 sz (* ssz (- 1.0 (* tailw tt (Math/sqrt tt))) hw)
+                                 al (* lal2 fadep (- 1.0 (* taila tt tt)) ha)
                                  ;; DETAIL tiers RE-LOAD colour each segment (wsl=1): one
                                  ;; brush-load per stroke is right for a gestural mark, but
                                  ;; at detail scale (ssz~2.2, ~4 segs = 8px) it drags the
@@ -1593,7 +1641,7 @@
                                  oby (* (double bay) (double (if (< wsl 1.0) 1.0 0.0)))
                                  cxs (+ cx0 obx (* wsl (- (double px) (double cx0))))
                                  cys (+ cy0 oby (* wsl (- (double py) (double cy0))))]
-                             [px py sz D0 sn0 tn0 al th chb hb cxs cys traw (spec-cap lvl ssz) selong (if detail? 1.0 0.0)]))
+                             [px py sz D0 sn0 tn0 al th chb hb cxs cys traw (spec-cap lvl ssz) selong (if detail? 1.0 0.0) endf cdx cdy]))
                          pre-records)]
           [rows reason])))))
 
@@ -1688,7 +1736,9 @@
                              [rows _] (stroke-segments
                                        nf dmap band-lvl
                                        {:x (max 0.0 (min hd cx)) :y (max 0.0 (min wd cy))
-                                        :ssz cssz :D D :sn 0.0 :tn tn :dirsign ds :curvature 0.5
+                                        :ssz cssz :D D
+                                        :sn (- (hash01 (+ (* i 31) band-lvl) 0 11) 0.5)
+                                        :tn tn :dirsign ds :curvature 0.5
                                         :stroke 2.0 :hd hd :wd wd :segs max-segs :stepf stepf
                                         :bendf 0.0 :hb 0.0 :traw traw :sgate sgate :blur-px blur-px
                                         :iw W :ih H :lth band-th :melt 0.0 :mkind :edge :gainv gain
@@ -1913,7 +1963,7 @@
                                       (let [[rows reason] (stroke-segments nf dmap lvl
                                                                                               {:x (max 0.0 (min hd x2)) :y (max 0.0 (min wd y2))
                                                                                                :ssz cssz
-                                                                                               :D D :sn 0.0 :tn tn :dirsign ds
+                                                                                               :D D :sn sn0 :tn tn :dirsign ds
                                                                                                :curvature curvature :stroke stroke :hd hd :wd wd
                                                                                                :segs segs :stepf stepf :bendf bendf
                                                                                                :hb (if (<= (long lvl) 1) 1.0 0.0)
@@ -2110,20 +2160,34 @@
      covariance: elongation e = 1 + min(stroke,1.5)·coh·(0.25+0.75·dlev) — capped: stroke
                  LENGTH comes from the segment chain (which follows the curve); unbounded
                  segment elongation made rigid needles that ink dark contours across edges;
-                 s0 = csz·(1 + variation·snoise) jitters size; Σ = R(θ)·diag((s0·√e)²,(s0/√e)²)·Rᵀ.
+                 `endf` (0..1) eases elongation toward a circle at both chain ends so
+                 brush caps are rounded rather than pointed; size jitter is applied at
+                 the seed/chain level (szf), so s0 = csz here;
+                 Σ = R(θ)·diag((s0·√se)²,(s0/√se)²)·Rᵀ.
      colour:     t = 0.15 + 0.85·max(coherence,dlev) blends blur→raw — mostly the smooth
                  blur in flat regions (seamless gradients, no stroke banding), raw at
                  edges/detail;
-                 contrast about 0.5; tone = 1 + variation·0.3·tnoise."
-  [x y csz dlev theta coherence snoise tnoise blur-rgb raw-rgb stroke variation contrast traw tcap selong rcap]
+                 contrast about 0.5; tone = 1 + variation·0.3·tnoise; snoise drives a
+                 per-stroke warm/cool temperature lean."
+  ([x y csz dlev theta coherence snoise tnoise blur-rgb raw-rgb stroke variation contrast traw tcap selong rcap]
+   (splat-record x y csz dlev theta coherence snoise tnoise blur-rgb raw-rgb
+                 stroke variation contrast traw tcap selong rcap 1.0))
+  ([x y csz dlev theta coherence snoise tnoise blur-rgb raw-rgb stroke variation contrast traw tcap selong rcap endf]
   (let [coh (+ min-coh (* (- 1.0 min-coh) coherence))
         e   (+ 1.0 (* (min (double stroke) 1.5) coh (+ 0.25 (* 0.75 (double dlev)))))
         ;; `selong` > 0 forces the elongation instead of deriving it from the local
         ;; tensor — the EDGE-BAND tier is BORN long-and-thin so that its across-edge
         ;; sigma is a property of the tier (ssz/selong) and not of whatever coherence
         ;; happens to be at that spot. 0 keeps the coherence-derived elongation.
-        se  (if (pos? (double selong)) (double selong) (Math/sqrt e))
-        s0  (* csz (+ 1.0 (* variation 0.5 (* 2.0 snoise))))
+        ;; `endf` (0..1, 1 = full body) eases the elongation toward a circle at the
+        ;; two ends of a brush chain — rounded caps instead of pointed leaves.
+        se0 (if (pos? (double selong)) (double selong) (Math/sqrt e))
+        se  (+ 1.0 (* (- se0 1.0) (double (or endf 1.0))))
+        ;; SIZE jitter is applied at the seed/chain level (szf in emit-levels), so s0 is
+        ;; csz directly; snoise now drives per-stroke TEMPERATURE only (it was also
+        ;; multiplying size here, which double-jittered once szf landed — while sn was
+        ;; passed as 0.0 everywhere, which left the temperature term dead).
+        s0  (double csz)
         sy  (/ s0 se)                 ; short axis across the stroke
         sxf (* s0 se)
         sx  (if (pos? (double rcap)) (max sy (min sxf (* 0.5 (double rcap)))) sxf)
@@ -2157,7 +2221,7 @@
                (max 0.0 (min 1.0 (* b tone (- 1.0 temp))))]]
     {:mean  [x y]
      :cov   (gauss/covariance sx sy theta)
-     :color color}))
+     :color color})))
 
 ;; main
 
@@ -2179,8 +2243,9 @@
         swirl      (double swirl)
         contrast   (double contrast)
         sfield     (or (:structure image) (structure/analyze image))
-        dmap       (or (:detail image)    (wavelet/placement-map image sfield))
         efull      (or (:edge-full image) (structure/full-edge image))
+        dmap       (let [d (or (:detail image) (wavelet/placement-map image sfield))]
+                     (if (:efull d) d (assoc d :efull efull)))
         ^doubles raw-px  pixels
         ^doubles blur-px (or (:blur image) pixels)
         ^doubles blurh-px (or (:blur-heavy image) blur-px)
@@ -2205,7 +2270,8 @@
         ;; each segment carries its sampled fields + taper alpha (stroke-segments did the
         ;; tracing); hand off to the pure `splat-record` math shared with the GPU.
         splats     (vec
-                     (for [[x y csz dlev sn tn alpha theta coherence hb hx hy traw tcap selong rcapf] segments
+                     (for [[x y csz dlev sn tn alpha theta coherence hb hx hy traw tcap selong rcapf
+                            endf cdx cdy] segments
                            :let [bilat-rgb (sample-arr blur-px width height hx hy)
                                  blur-rgb  (if (and hb (pos? (double hb)))
                                              (sample-arr blurh-px width height hx hy)
@@ -2224,7 +2290,11 @@
                                  [bcr bcg bcb] bilat-rgb
                                  [rr rg rb]   (sample-arr raw-px width height hx hy)
                                  d (max (Math/abs (- rr bcr)) (Math/abs (- rg bcg)) (Math/abs (- rb bcb)))
-                                 w (max 0.0 (min 1.0 (/ (- d 0.12) 0.15)))
+                                 ;; SIZE-AWARE region-consistency clamp (mirror gen/emitSplat):
+                                 ;; off at <=1.5px, full by 4.5px — a 1-2px dab's raw sample
+                                 ;; IS the detail it paints, not an outlier to blur away.
+                                 sizew (max 0.0 (min 1.0 (/ (- (double csz) 1.5) 3.0)))
+                                 w (* (max 0.0 (min 1.0 (/ (- d 0.12) 0.15))) sizew)
                                  raw-rgb [(+ (* (- 1.0 w) rr) (* w bcr))
                                           (+ (* (- 1.0 w) rg) (* w bcg))
                                           (+ (* (- 1.0 w) rb) (* w bcb))]]]
@@ -2234,8 +2304,12 @@
                                             (if (pos? (double (or rcapf 0.0)))
                                               (edge-run efull x y (Math/cos theta) (Math/sin theta)
                                                         (* 6.0 (double csz)))
-                                              0.0))
+                                              0.0)
+                                            (or endf 1.0))
                               :alpha (double alpha)
+                              ;; ridge clip vector (centre -> ridge, image row,col px);
+                              ;; the render shaders attenuate the wrong side of the ridge.
+                              :clip [(double (or cdx 0.0)) (double (or cdy 0.0))]
                               ;; ABSOLUTE subjectness at the stroke's own mean, carried to
                               ;; the render shader (texel 3i+2.y) so Hardness can spend
                               ;; itself on detailed foreground instead of smooth

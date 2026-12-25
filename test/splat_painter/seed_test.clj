@@ -294,9 +294,13 @@
     ;; (992→989) the edge-band tier's density now FADES IN over the rung below its
     ;; liner-threshold precondition instead of switching on whole (band-fade-to); this
     ;; fixture's 0.6 finest rung sits inside that window, so it gets slightly less band.
-    (is (= 989 (count splats)))
-    (is (approx= 0.5  23170.728  sx) "Σ mean-x")
-    (is (approx= 0.5  29339.062  sy) "Σ mean-y")
+    ;; (989→913) edge-snap concavity fix + full-resolution liner snap: strokes no longer
+    ;; chase parabolic minima on edge shoulders or snap to the blurred placement ridge,
+    ;; so a few chains stop where the ridge actually ends. CPU's size-aware region clamp
+    ;; and live per-stroke temperature also move Σcolour.
+    (is (= 913 (count splats)))
+    (is (approx= 0.5  21495.567  sx) "Σ mean-x")
+    (is (approx= 0.5  28220.596  sy) "Σ mean-y")
     ;; (219958.654→219919.378) the RIDGE CROP: a stroke's long axis is capped at
     ;; half the distance its ridge stays alive along its own tangent, so strokes
     ;; that would have painted past the end of their feature get shorter. Σdet
@@ -311,8 +315,8 @@
     ;; — fewer, larger strokes. Σdet barely moving while the count drops by a fifth is
     ;; the signature of a ladder-depth change; a count change with Σdet held exactly
     ;; would be a placement change and should be investigated instead.
-    (is (approx= 1.0  220560.133 sd) "Σ det(cov)")
-    (is (approx= 0.05 1097.259    sc) "Σ colour")))
+    (is (approx= 1.0  220586.293 sd) "Σ det(cov)")
+    (is (approx= 0.05 1181.680    sc) "Σ colour")))
 
 (deftest fine-seeds-trace-tapered-brush-strokes
   ;; the brush-stroke contract: a textured image yields fine-level chains whose segments
@@ -1643,9 +1647,9 @@
               (layered-means dmap nf 0.6 6.0 0.5 0.5 2.5 1.0 [1.0 1.0 1.0 1.0] cnt H W px px px))
         emitted (count (filter (fn [s] (and (zero? (double (nth s 14)))
                                             ;; lvl is conj'd onto the record, so its index
-                                            ;; tracks the record's width (16 since the
-                                            ;; ridge-crop flag landed)
-                                            (>= (long (nth s 16)) 2))) segs))
+                                            ;; tracks the record's width (19 since the
+                                            ;; end-round/clip fields landed)
+                                            (>= (long (nth s (dec (count s)))) 2))) segs))
         lp (seed/layer-params dmap 0.6 6.0 0.5 0.5 2.5 [1.0 1.0 1.0 1.0] cnt H W)
         demand (double (:det-demand lp))]
     (is (pos? emitted) "the detail tier is live on this fixture")
@@ -1969,3 +1973,114 @@
     (is (< worst 0.30)
         (str "largest single-notch refinement is " (format "%.1f%%" (* 100.0 worst))
              " of the finest size; finest: " (mapv (fn [f] (format "%.2f" f)) fin)))))
+
+;; --- ridge snap, end rounding, clip plane, pressure texture -------------------
+
+(deftest edge-snap-climbs-shoulders-and-reads-full-res-ridge
+  (let [H 64 W 64 n (* H W)
+        e (double-array n)
+        _ (dotimes [x H]
+            (dotimes [y W]
+              (let [d (/ (- (double y) 32.0) 3.0)]
+                (aset e (+ (* x W) y) (Math/exp (- (* d d)))))))
+        c2 (double-array n 1.0) s2 (double-array n) coh (double-array n 1.0)
+        nf {:h H :w W :src-h H :src-w W :c2 c2 :s2 s2 :coherence coh}
+        dmap {:h H :w W :src-h H :src-w W :edge e}
+        flat (assoc dmap :edge (double-array n))
+        snap @#'splat-painter.seed/edge-snap]
+    (testing "a seed on a convex shoulder moves TOWARD the peak, never to the parabola minimum"
+      (let [[_ yl] (snap dmap nf 32.0 28.0 1.75 63.0 63.0 0.65)
+            [_ yr] (snap dmap nf 32.0 36.0 1.75 63.0 63.0 0.65)
+            [_ yp] (snap dmap nf 32.0 32.0 1.75 63.0 63.0 0.65)]
+        (is (> yl 28.0) (str "left shoulder must climb toward the ridge, got " yl))
+        (is (< yr 36.0) (str "right shoulder must climb toward the ridge, got " yr))
+        (is (< (Math/abs (- (double yp) 32.0)) 0.05) "the peak itself stays put")))
+    (testing "a supplied full-res edge map is used instead of the placement edge channel"
+      (let [[_ y] (snap flat nf 32.0 28.0 1.75 63.0 63.0 0.65 dmap)]
+        (is (> y 28.0) "full-res ridge pulls the seed toward the true feature")))))
+
+(deftest splat-end-rounding-and-clip-packing
+  (let [mk (fn [endf]
+             (seed/splat-record 0.0 0.0 2.0 1.0 0.0 1.0 0.0 0.0
+                                [0.5 0.5 0.5] [0.5 0.5 0.5]
+                                1.5 0.0 1.0 0.0 1.0 0.0 0.0 endf))
+        round-s (mk 0.0)
+        body-s  (mk 1.0)
+        det (fn [{[c00 c01 _ c11] :cov}]
+              (let [c01 (double c01)] (- (* (double c00) (double c11)) (* c01 c01))))]
+    (is (< (Math/abs (- (double (nth (:cov round-s) 0))
+                        (double (nth (:cov round-s) 3)))) 1e-9)
+        "endf=0 makes the cap round (equal eigenvalues) regardless of elongation")
+    (is (> (/ (double (nth (:cov body-s) 0)) (double (nth (:cov body-s) 3))) 1.5)
+        "endf=1 keeps the elongated body")
+    (is (< (Math/abs (- (det round-s) (det body-s))) 1e-9)
+        "rounding caps changes eccentricity only, not the splat area"))
+  (testing "pack-splats carries the ridge clip in texel 3i+2 .zw and defaults it to 0"
+    (let [p (shader/pack-splats
+             [{:mean [1.0 2.0] :cov [1.0 0.0 0.0 1.0] :color [0.5 0.5 0.5]
+               :alpha 1.0 :detail 0.5 :clip [0.25 -0.5]}
+              {:mean [3.0 4.0] :cov [1.0 0.0 0.0 1.0] :color [0.5 0.5 0.5]
+               :alpha 1.0 :detail 0.5}])]
+      (is (== 0.25 (nth p 10)))
+      (is (== -0.5 (nth p 11)))
+      (is (== 0.0 (nth p 22)))
+      (is (== 0.0 (nth p 23))))))
+
+(deftest one-sided-strokes-carry-a-ridge-clip
+  (let [img (fields/prepare
+             (gray-img 64 64 (fn [_x y] (if (< y 32) 0.15 0.85))))
+        {:keys [splats]} (seed/splat-field img {:count 6000 :size 4.0 :detail 1.0
+                                                :variation 0.5 :curvature 0.5
+                                                :stroke 2.5})
+        near (for [{:keys [mean clip]} splats
+                   :let [[x y] mean [cdx cdy] clip
+                         n (Math/sqrt (+ (* (double cdx) (double cdx))
+                                         (* (double cdy) (double cdy))))]
+                   :when (and (> n 1e-3) (> x 12.0) (< x 52.0)
+                              (or (< y 31.0) (> y 33.0)))]
+               {:y y :cdx cdx :cdy cdy :n n})]
+    (is (> (count near) 0) "crisp boundary strokes take a side and emit a clip vector")
+    (is (every? (fn [{:keys [y cdy]}] (> (* (double cdy) (- 32.0 (double y))) 0.0)) near)
+        "every clip vector points from the stroke centre back toward the boundary")))
+
+(deftest stroke-pressure-taper-varies-per-stroke
+  (let [H 32 W 32 n (* H W)
+        px (:pixels (gray-img H W (fn [_ _] 0.5)))
+        nf {:h H :w W :src-h H :src-w W
+            :c2 (double-array n 1.0) :s2 (double-array n) :coherence (double-array n 1.0)}
+        arr (double-array n 1.0)
+        dmap {:h H :w W :src-h H :src-w W :dmax 1.0
+              :edge (double-array n 0.5) :sharp arr :mid arr :detail arr}
+        stroke-segments @#'splat-painter.seed/stroke-segments
+        opts (fn [bph]
+               {:x 16.0 :y 16.0 :ssz 1.4 :D 0.5 :sn 0.0 :tn 0.0 :dirsign 1.0
+                :curvature 0.5 :stroke 2.5 :hd 31.0 :wd 31.0 :segs 8 :stepf 0.8
+                :bendf 0.0 :hb 0.0 :traw 0.7 :sgate 1.0 :blur-px px :iw W :ih H
+                :lth 0.5 :melt 0.0 :mkind :sharp :gainv 1.0 :blurd-px px
+                :bph bph :sideo 0.55 :selong 0.0})
+        [soft _] (stroke-segments nf dmap 5 (opts 0.0))
+        [dry _]  (stroke-segments nf dmap 5 (opts 1.0))
+        last-row (fn [rows] (nth rows (dec (count rows))))]
+    (is (>= (count soft) 4) "the flat-ridge fixture traces a full chain")
+    (is (> (double (nth (last-row soft) 2)) (double (nth (last-row dry) 2)))
+        "higher pressure phase keeps a fatter tail (width pressure curve)")
+    (is (> (double (nth (last-row soft) 6)) (double (nth (last-row dry) 6)))
+        "higher pressure phase keeps a stronger tail (alpha pressure curve)")))
+
+(deftest per-stroke-temperature-is-live
+  ;; The temperature term reads snoise, which used to be passed as 0.0 everywhere it was
+  ;; built (so the feature was dead), while size jitter had already moved to the seed
+  ;; (szf) — using snoise for size here as well would have double-jittered. Check the
+  ;; colour lean is live and the size stays put.
+  (let [mk (fn [sn]
+             (seed/splat-record 10.0 20.0 5.0 0.5 0.0 0.5 sn 0.0
+                                [0.4 0.4 0.4] [0.4 0.4 0.4]
+                                2.5 0.5 1.0 0.0 1.0 0.0 0.0))
+        [r0 _ b0] (:color (mk 0.0))
+        [rw _ bw] (:color (mk 0.5))
+        det (fn [{[c00 c01 _ c11] :cov}]
+              (- (* (double c00) (double c11)) (* (double c01) (double c01))))]
+    (is (> rw r0) "positive snoise leans warm (R up)")
+    (is (< bw b0) "positive snoise leans warm (B down)")
+    (is (< (Math/abs (- (det (mk 0.0)) (det (mk 0.5)))) 1e-9)
+        "snoise no longer jitters size (size jitter lives at the seed)")))
