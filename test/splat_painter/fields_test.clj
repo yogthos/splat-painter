@@ -5,16 +5,39 @@
    checksum of one builder's arrays; any change that alters a field trips it here
    rather than silently repainting every picture."
   (:require [clojure.test :refer [deftest is testing]]
-            [splat-painter.image :as image]
             [splat-painter.structure :as structure]
             [splat-painter.wavelet :as wavelet]
             [splat-painter.fields :as fields]
             [splat-painter.residual :as residual]
             [splat-painter.seed :as seed]))
 
-(def ^:private fixture "test/splat_painter/fixtures/eye.jpeg")
+(defn- fixture-img
+  "A deterministic 64x64 RGB image built in memory. Decoding a JPEG fixture goes
+   through gdk-pixbuf/libjpeg and its pixels drift between platforms and loader
+   versions, which moved every pinned checksum on CI. Smooth ramps plus hard-edged
+   blocks and stripes exercise gradients, boundaries and texture without depending
+   on the decoder."
+  []
+  (let [H 64 W 64
+        px (double-array (* H W 3))]
+    (dotimes [x H]
+      (dotimes [y W]
+        (let [base (* 3 (+ (* x W) y))
+              r (/ (double (+ (* 3 x) y)) 256.0)
+              g (if (and (>= x 14) (< x 42) (>= y 18) (< y 48))
+                  0.85
+                  (+ 0.15 (* 0.55 (/ (double (+ x y)) 126.0))))
+              b (cond
+                  (and (>= x 44) (< x 58) (zero? (mod y 4))) 0.95
+                  (< (mod (+ (* 2 x) y) 13) 3) (* 0.7 (/ (double y) 63.0))
+                  :else (+ 0.1 (* 0.4 (/ (double x) 63.0))))
+              r (if (zero? (mod x 9)) (- 1.0 r) r)]
+          (aset px base (max 0.0 (min 1.0 r)))
+          (aset px (inc base) (max 0.0 (min 1.0 g)))
+          (aset px (+ 2 base) (max 0.0 (min 1.0 b))))))
+    {:height H :width W :channels 3 :pixels px}))
 
-(defn- img [] (image/load-image fixture 64))
+(defn- img [] (fixture-img))
 
 (defn- ck
   "Order-sensitive checksum of a ^doubles array: Σ vᵢ·(i mod 7 + 1). Position-weighted,
@@ -29,11 +52,11 @@
 
 (deftest bilateral-blur-is-stable
   (testing "the edge-aware light blur (the most expensive field)"
-    (is (approx= 1e-6 15009.381648121473 (ck (structure/bilateral-blur (img) 3))))))
+    (is (approx= 1e-6 22118.13299492022 (ck (structure/bilateral-blur (img) 3))))))
 
 (deftest box-blur-is-stable
   (testing "the separable box blur every other field is built on"
-    (is (approx= 1e-6 15050.330980392244 (ck (structure/blur-image (img) 2))))))
+    (is (approx= 1e-6 22137.03799900787 (ck (structure/blur-image (img) 2))))))
 
 (deftest dominant-blur-is-stable
   (testing "the coverage tiers' colour source"
@@ -45,28 +68,28 @@
     ;; resolution, outward bleed Σ on img/portrait.jpg went 28.55 (third) → 25.18
     ;; (half) → 23.58 (full). Costs 0.48s→1.56s on a 1024px frame, which no longer
     ;; governs — the app builds fields on the GPU and this is the reference path.
-    (is (approx= 1e-6 13928.521062225938 (ck (structure/dominant-blur (img) 6))))))
+    (is (approx= 1e-6 22012.45327573077 (ck (structure/dominant-blur (img) 6))))))
 
 (deftest structure-tensor-is-stable
   (testing "orientation / coherence / flow"
     (let [sf (structure/analyze (img))]
-      (is (approx= 1e-6 26948.95038691415 (ck (:theta sf))))
-      (is (approx= 1e-6 12543.827788502585 (ck (:coherence sf))))
-      (is (approx= 1e-6 28941.23481404941 (ck (:flow-theta sf)))))))
+      (is (approx= 1e-6 31836.212522863138 (ck (:theta sf))))
+      (is (approx= 1e-6 12277.631261527416 (ck (:coherence sf))))
+      (is (approx= 1e-6 30283.942270323976 (ck (:flow-theta sf)))))))
 
 (deftest placement-map-is-stable
   (testing "the wavelet detail maps that drive placement"
     (let [dm (wavelet/placement-map (img) (structure/analyze (img)))]
-      (is (approx= 1e-6 7438.358239256164 (ck (:detail dm))))
-      (is (approx= 1e-6 6862.340326887574 (ck (:sharp dm)))))))
+      (is (approx= 1e-6 7033.0779453007235 (ck (:detail dm))))
+      (is (approx= 1e-6 6549.577819680378 (ck (:sharp dm)))))))
 
 (deftest prep-noise-is-stable
   (testing "the baked orientation field, both ends of the Swirl dial"
     (let [nf (seed/prep-noise (structure/analyze (img)))]
-      (is (approx= 1e-6 -7986.781693016991 (ck (:c2 nf))))
-      (is (approx= 1e-6 -2100.4643701075915 (ck (:s2 nf))))
-      (is (approx= 1e-6 -7391.388662699906 (ck (:c2s nf))))
-      (is (approx= 1e-6 -1844.471251604193 (ck (:s2s nf)))))))
+      (is (approx= 1e-6 -10908.888259095065 (ck (:c2 nf))))
+      (is (approx= 1e-6 -7047.670931917127 (ck (:s2 nf))))
+      (is (approx= 1e-6 -10701.353487402277 (ck (:c2s nf))))
+      (is (approx= 1e-6 -6942.851426554333 (ck (:s2s nf)))))))
 
 (deftest prepare-assembles-every-field
   (testing "fields/prepare wires each builder to the right key"
