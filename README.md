@@ -56,7 +56,9 @@ scale-matched ink strokes admitted by the bilateral-vs-dominant difference signa
 glyph and line interiors fill cleanly. Continuous stroke-aligned bristle streaks,
 canvas tooth and pressure-dependent ragged edges (bristle tracks with different reach
 and notched shoulders; drier, lower-alpha tails break up more) are seeded in image
-space so the texture lines up across overlapping segments of the same stroke.
+space at low, paint-drag frequencies so overlapping segments agree on smooth marks,
+and gated by subjectness so detailed subjects get the brush texture while flat bokeh
+stays smooth.
 
 ## Run
 
@@ -99,9 +101,10 @@ Sliders (live):
 - **Cut-in**, edge-band tier strength: restates silhouettes from their own sides, so
   a coat or hair against an out-of-focus background loses its grey fringe. 0 turns it
   off. The effect saturates around 1.0 (the default)
-- **Streak / Grain / EdgeTex**, render-time brush texture: bristle tonal grooves along
-  the drag, canvas-tooth brightness/chroma mottle, and ragged bristle break-up of
-  stroke contours (0 = clean ellipse)
+- **Streak / Grain / EdgeTex**, render-time brush texture: smooth bristle tonal
+  grooves along the drag, canvas-tooth brightness/chroma mottle, and ragged bristle
+  break-up of stroke contours (0 = clean ellipse). Detail-gated: flat background
+  regions keep only a trace of texture
 
 ## Test & check
 

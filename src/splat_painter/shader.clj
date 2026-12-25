@@ -285,6 +285,7 @@ flat out vec2  v_mean;           // splat mean — per-stroke noise seed
 flat out float v_edge;           // per-stroke edge-raggedness amount (0 on base strokes)
 flat out float v_sig;            // stroke stdev — sets the PROPORTIONAL texture frequency
 flat out float v_texg;           // size mute: full on fine strokes, faint on large ones
+flat out float v_detail;         // absolute subjectness: texture fades out in flat bokeh
 flat out vec2  v_clip;           // ridge clip vector (centre -> ridge, image px); (0,0) = off
 out vec2 v_d;                    // image-space offset from the mean (rows, cols)
 
@@ -295,6 +296,7 @@ void main(){
   vec4 t1 = texelFetch(u_splats, 3 * splat + 1);
   vec4 t2 = texelFetch(u_splats, 3 * splat + 2);
   v_alpha = t2.x;
+  v_detail = t2.y;
   v_clip  = t2.zw;
   float c00 = t0.z, c01 = t0.w, c11 = t1.x;
   float det = max(c00 * c11 - c01 * c01, 1e-8);
@@ -353,7 +355,8 @@ void main(){
 }"))
 
 (def ^:private fs-src-quad
-  "#version 330 core
+  (str "#version 330 core
+const vec2 DETAIL_KNEE = vec2(" (first detail-knee) ", " (second detail-knee) ");
 flat in vec3  v_color;
 flat in vec3  v_prec;
 flat in float v_hard;
@@ -363,6 +366,7 @@ flat in vec2  v_mean;
 flat in float v_edge;
 flat in float v_sig;
 flat in float v_texg;
+flat in float v_detail;
 flat in vec2  v_clip;
 in vec2 v_d;
 uniform float u_opacity;
@@ -419,26 +423,34 @@ void main(){
   // version of those effects, not a physical bristle simulation.
   float dry = clamp(1.0 - v_alpha, 0.0, 1.0);
 
-  // BRISTLE STREAKS: bands ACROSS the stroke, slowly varying ALONG it — the grooves
-  // a loaded brush drags. Two scales: broad grooves plus finer bristle tips, so the
-  // contour breaks up without turning into sandpaper. One field drives both the
+  // DETAIL GATE: texture is a foreground/handling quality — it should enrich
+  // detailed subjects, not speckle smooth bokeh/sky/background. Absolute subjectness
+  // (v_detail, same field hardness rides) fades streak/grain down in flat regions.
+  float dgate = smoothstep(DETAIL_KNEE.x, DETAIL_KNEE.y, v_detail);
+
+  // BRISTLE STREAKS: broad bands ACROSS the stroke, slowly varying ALONG it — the
+  // grooves a loaded brush drags. Frequencies are kept low (several px per groove,
+  // not sub-pixel) so the pattern reads as smooth paint drag, never salt-and-pepper
+  // noise; the second scale is gently finer, low-weight. One field drives both the
   // tonal streak and the ragged edge.
-  float streak  = vnoise(vec2(acrossG * 0.7, alongG * 0.06) * fscale + seed) - 0.5;
-  float bristle = vnoise(vec2(acrossG * 1.6, alongG * 0.09) * fscale + seed + 31.0) - 0.5;
-  float rag = streak * 0.6 + bristle * 0.4;
+  float streak  = vnoise(vec2(acrossG * 0.24, alongG * 0.03) * fscale + seed) - 0.5;
+  float bristle = vnoise(vec2(acrossG * 0.45, alongG * 0.04) * fscale + seed + 31.0) - 0.5;
+  float rag = streak * 0.75 + bristle * 0.25;
 
   // GRAIN: isotropic tooth in the stroke's OWN frame, spatially continuous so the
-  // tooth of one stroke does not change at every segment boundary.
-  float gn = vnoise(vec2(acrossG, alongG) * 0.5 * fscale + seed * 1.7)        - 0.5;
-  float gs = vnoise(vec2(acrossG, alongG) * 0.5 * fscale + seed * 1.7 + 19.0) - 0.5;
+  // tooth of one stroke does not change at every segment boundary. Lower frequency
+  // (~5px) makes it a soft canvas mottle instead of per-pixel noise.
+  float gn = vnoise(vec2(acrossG, alongG) * 0.18 * fscale + seed * 1.7)        - 0.5;
+  float gs = vnoise(vec2(acrossG, alongG) * 0.18 * fscale + seed * 1.7 + 19.0) - 0.5;
 
   // RAGGED EDGE: bristle tracks along the drag get different reach (comb near 1
   // extends the contour past the clean ellipse, comb near 0 pulls it inward) and
   // bristle gaps notch the shoulder's alpha. Both are coherent in image space, so
   // overlapping segments agree on the same tufts instead of averaging them back to
   // a clean ellipse (why the old pdf-only nudge measured as doing nothing). Core is
-  // untouched, v_edge is 0 on base coverage strokes, and dry tails break up more.
-  float edgeAmt = min(1.0, v_edge * (0.75 + 0.85 * dry));
+  // untouched, v_edge is 0 on base coverage strokes, dry tails break up more, and
+  // bokeh keeps only a light amount of raggedness.
+  float edgeAmt = min(1.0, v_edge * (0.75 + 0.85 * dry) * mix(0.30, 1.0, dgate));
   float comb = clamp(rag * 3.0 + 0.5, 0.0, 1.0);     // 0 = gap, 1 = bristle tip
   float reach = 1.0 + edgeAmt * 0.80 * (2.0 * comb - 1.0);
   float pdf = max(pdf0 / max(reach * reach, 0.12), 0.0);
@@ -471,19 +483,21 @@ void main(){
   // dark underlayers — gate by the stroke's own luminance so shadows stay smooth.
   float lum  = dot(v_color, vec3(0.299, 0.587, 0.114));
   float gate = smoothstep(0.02, 0.26, lum);
-  // v_texg mutes streak+grain on the large low-detail strokes (see the vertex shader).
-  float sAmt = u_tex_streak * gate * v_texg * (0.65 + 0.7 * dry);
-  float gAmt = u_tex_grain * gate * v_texg;
+  // v_texg mutes streak+grain on the large low-detail strokes (see the vertex shader);
+  // tgate fades them out in flat bokeh/background so smooth regions stay smooth.
+  float tgate = mix(0.12, 1.0, dgate);
+  float sAmt = u_tex_streak * gate * v_texg * tgate * (0.65 + 0.7 * dry);
+  float gAmt = u_tex_grain * gate * v_texg * tgate;
 
   // grain INHERITS the stroke's colour + lightness: it mottles brightness and the
   // stroke's OWN saturation (thicker vs thinner pigment = a richer/greyer version of
   // the same hue), never a foreign colour cast.
-  float bright = 1.0 + sAmt * streak + 0.6 * sAmt * bristle + gAmt * gn;
-  float sat = 1.0 + gAmt * 0.6 * gs;
+  float bright = 1.0 + sAmt * streak + 0.4 * sAmt * bristle + gAmt * gn;
+  float sat = 1.0 + gAmt * 0.35 * gs;
   vec3  base = mix(vec3(lum), v_color, sat);   // same hue, varied richness
    vec3  col = clamp(base * bright, 0.0, 1.0);
    frag = vec4(col * a, a);        // premultiplied; blend (ONE, ONE_MINUS_SRC_ALPHA)
-}")
+}"))
 
 ;; layer blit (layered repainting)
 ;; Attribute-less, like vs-src-quad: 6 GL_TRIANGLES from gl_VertexID cover the
