@@ -48,10 +48,15 @@ The broad tiers subdivide, while medium layers overlap and mix. Fine seeds trace
 Strokes are modelled as pressure-driven brush marks: each chain tapers in size and
 alpha along its own pressure curve, rounds off at both ends instead of ending in
 points, and carries a ridge clip plane so a one-sided stroke stops at the silhouette
-instead of feathering its paint across it. The render shader adds continuous
-stroke-aligned bristle streaks, canvas tooth and pressure-dependent ragged edges
-(drier, lower-alpha tails break up more), all seeded in image space so the texture
-lines up across overlapping segments of the same stroke.
+instead of feathering its paint across it. The render shader also clips each splat's
+paint where its colour disagrees with the source region under it (so black ink cannot
+spill onto white paper and white underpaint cannot smear across a silhouette). Thin
+features — a dark letter stroke on white, a bright finger on dark — get full-strength,
+scale-matched ink strokes admitted by the bilateral-vs-dominant difference signal, so
+glyph and line interiors fill cleanly. Continuous stroke-aligned bristle streaks,
+canvas tooth and pressure-dependent ragged edges (bristle tracks with different reach
+and notched shoulders; drier, lower-alpha tails break up more) are seeded in image
+space so the texture lines up across overlapping segments of the same stroke.
 
 ## Run
 
@@ -94,6 +99,9 @@ Sliders (live):
 - **Cut-in**, edge-band tier strength: restates silhouettes from their own sides, so
   a coat or hair against an out-of-focus background loses its grey fringe. 0 turns it
   off. The effect saturates around 1.0 (the default)
+- **Streak / Grain / EdgeTex**, render-time brush texture: bristle tonal grooves along
+  the drag, canvas-tooth brightness/chroma mottle, and ragged bristle break-up of
+  stroke contours (0 = clean ellipse)
 
 ## Test & check
 

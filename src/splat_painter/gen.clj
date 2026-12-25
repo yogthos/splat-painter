@@ -179,15 +179,16 @@ float edgeAt(float x, float y){
 // seed/run-taps or the two paths crop differently.
 const float EDGE_FLOOR = 0.10;   // mirror seed/edge-floor
 const int RUN_TAPS = 8;
-// THIN-BRIGHT admission (mirror seed/thin-gain + seed/layered-means). The placement
-// maps are edge/detail-ENERGY, normalized — they light a thin bright feature's
-// BOUNDARY and miss its INTERIOR, so the fine tier never fills the gap a fat base
-// stroke leaves down a finger's middle. lum(bilateral) - lum(dominant-blur) is that
-// 'inside a thin bright shape' signal: the bilateral stays bright, the brush-sized
-// dominant blur is pulled toward the surrounding dark. THIN_GAIN scales it into the
-// dithered admission probability. Fine tier only — it paints the bright bilateral,
-// so admitting it fills the gap with the right colour (broad/base use the dominant
-// blur, which goes dark on a thin finger). Keep THIN_GAIN == seed/thin-gain.
+// THIN-FEATURE admission (mirror seed/thin-gain + seed/layered-means). The placement
+// maps are edge/detail-ENERGY, normalized — they light a thin feature's BOUNDARY and
+// miss its INTERIOR, so the fine tier never fills the gap a fat base stroke leaves
+// down a finger's middle, or across the solid stroke of a dark letter on white.
+// |lum(bilateral) - lum(dominant-blur)| is that interior signal in EITHER polarity:
+// the bilateral stays on the feature's own side while the brush-sized dominant blur
+// is pulled toward the surrounding ground. THIN_GAIN scales it into the dithered
+// admission probability. Scale-matched to liner strokes so it fills the feature at
+// its own width instead of stamping a fat daub across it. Keep THIN_GAIN ==
+// seed/thin-gain.
 const float THIN_GAIN = 8.0;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 // FULL-RESOLUTION edge strength, carried in the raw texture's alpha (mirror
@@ -316,6 +317,11 @@ vec3 sampleRGB(sampler2D tex, float x, float y){   // W×H, 4-tap bilinear (mirr
   return mix(r0, r1, fy);                             // along the COL axis (y0->y1)
 }
 
+vec3 sampleRGBNear(sampler2D tex, float x, float y){
+  ivec2 c = clamp(ivec2(int(floor(y + 0.5)), int(floor(x + 0.5))),
+                  ivec2(0), ivec2(u_W - 1, u_H - 1));
+  return texelFetch(tex, c, 0).rgb;
+}
 // splat-record (mirror seed/splat-record) + emit one captured record. `alpha` is the
 // stroke taper (1.0 for base fills, fading toward a fine stroke's tail).
 // (hx,hy) = the chain HEAD's position — the colour-sample point for EVERY segment:
@@ -324,12 +330,14 @@ vec3 sampleRGB(sampler2D tex, float x, float y){   // W×H, 4-tap bilinear (mirr
 // `cohmul` rounds MELTED bokeh strokes off (coherence → 0 kills the elongation
 // and pulls the colour toward the smooth blur): an elongated needle on a soft
 // gradient always reads as a directional streak, however faithful its colour.
-void emitSplat(float px, float py, float hx, float hy, float csz, float D, float sn, float tn, float alpha, float hb, float traw, float tcap, float cohmul, float selong, float rcap, float endf, float cdx, float cdy){
+void emitSplat(float px, float py, float hx, float hy, float csz, float D, float sn, float tn, float alpha, float hb, float traw, float tcap, float cohmul, float selong, float rcap, float endf, float cdx, float cdy, float thin){
   vec2  tc    = fieldsAt(px, py);
   float theta = tc.x, coh0 = tc.y * cohmul;
-  vec3  bilat = sampleRGB(u_blurTex, hx, hy);
+  // thin-feature ink samples NEAREST: bilinear on a 1-2px glyph/wire mixes in its
+  // ground and paints grey; nearest keeps the feature colour for the ground clip.
+  vec3  bilat = (thin > 0.5) ? sampleRGBNear(u_blurTex, hx, hy) : sampleRGB(u_blurTex, hx, hy);
   vec3  blur  = (hb > 0.5) ? sampleRGB(u_blurHTex, hx, hy) : bilat;
-  vec3  raw   = sampleRGB(u_rawTex,  hx, hy);
+  vec3  raw   = (thin > 0.5) ? sampleRGBNear(u_rawTex, hx, hy) : sampleRGB(u_rawTex, hx, hy);
   // REGION-CONSISTENCY clamp (mirror seed/splat-field): the bilateral DEFINES the
   // region; raw specificity is only trusted when consistent with it. In-region
   // micro-contrast keeps full raw pop; an edge-straddling raw sample is pulled to
@@ -463,12 +471,16 @@ void main(){
   // into a smooth density ramp.
   float dv = mapAt(u_sharp[k], cx, cy);
   float thd = th * (0.75 + 0.5 * hash01(i*43 + lvl, j, 19));
-  // THIN-BRIGHT admission (mirror seed/layered-means): the fine tier's map is silent
-  // inside a thin bright shape, so admit it where lum(bilateral)-lum(dominant) fires.
-  // The dither turns the knife edge into a density ramp.
-  float thp = THIN_GAIN * (dot(sampleRGB(u_blurTex, cx, cy), LUMA)
-                           - dot(sampleRGB(u_blurHTex, cx, cy), LUMA));
-  bool thinAdmit = (lvl == 2) && (hash01(i*59 + lvl, j, 59) < thp);
+  // THIN-FEATURE admission (mirror seed/layered-means): the fine tier's map is silent
+  // inside a thin shape — bright finger on dark OR dark letter stroke on white — so
+  // admit it where bilateral and dominant blur disagree, in EITHER polarity. The
+  // dither turns the knife edge into a density ramp. Scale-matched: only liner-scale
+  // strokes fill a thin feature; a fat stroke would blob across it.
+  float thp = THIN_GAIN * abs(dot(sampleRGB(u_blurTex, cx, cy), LUMA)
+                            - dot(sampleRGB(u_blurHTex, cx, cy), LUMA));
+  // The edge-band overlay owns silhouettes, not thin-feature interiors: exclude it.
+  bool thinAdmit = (lvl >= 2 && ssz < 3.5 && u_selong[k] <= 0.0)
+                && (hash01(i*59 + lvl, j, 59) < thp);
   if (lvl > 0 && dv * gain < thd && !thinAdmit) return;         // not detailed enough -> discard
   // SUBDIVISION (mirror of seed/layered-means), broad/mid tiers only: a cell claimed
   // by the next-finer level (slot k-1 — slots are finest-first) is not painted by
@@ -548,10 +560,14 @@ void main(){
   // crisp feature (low sharpAt) keeps full raw fidelity.
   if (lvl >= 2) traw *= 1.0 - 0.7 * sharpAt(cx, cy);
   // colour-specificity ceiling per level (mirror seed/spec-cap): broad layers
-  // paint AVERAGED colour, mids halfway, fine layers fully specific
-  float tcap = (lvl <= 1) ? 0.60 : (ssz2 < 3.5) ? 1.0 : (ssz2 < 8.0) ? 0.7 : 0.35;
+  // paint AVERAGED colour, mids halfway, fine layers fully specific. Coverage
+  // (lvl <= 1) also fades raw specificity out by NOMINAL brush size (mirror
+  // seed/coverage-att): a 20px daub centred on a 3px letter must not stamp its
+  // raw pixel across the paper.
+  float covAtt = 1.0 - smoothstep(6.0, 12.0, ssz * szf);
+  float tcap = (lvl <= 1) ? 0.60 * covAtt : (ssz2 < 3.5) ? 1.0 : (ssz2 < 8.0) ? 0.7 : 0.35;
   if (lvl == 0) {                                 // base fill: one full-alpha splat
-    emitSplat(x2, y2, x2, y2, ssz2, D, snoise, tnoise, 1.0, hb, traw, tcap, 1.0 - melt, 0.0, 0.0, 1.0, 0.0, 0.0);
+    emitSplat(x2, y2, x2, y2, ssz2, D, snoise, tnoise, 1.0, hb, traw, tcap, 1.0 - melt, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -563,7 +579,10 @@ void main(){
   int   segs  = u_segs[k];                       // scale-relative stroke behaviour:
   float stepf = u_stepf[k];                      // broad levels stroke long and curl,
   float bendf = u_bendf[k];                      // fine levels make short precise marks
-  bool snapE = (lvl >= 2);                       // fine strokes glue to the edge ridge
+  // fine strokes glue to the edge ridge, EXCEPT thin-feature ink: it starts inside a
+  // thin glyph/finger and fills that interior, so it stays put (no flank snap, no side
+  // offset, hence a zero ridge clip) rather than outlining the feature.
+  bool snapE = (lvl >= 2 && !thinAdmit);
   // LINER discipline keys on PHYSICAL stroke size, not level index (mirror seed):
   // which level paints fine detail depends on the sliders — any small accent
   // chain must follow the original detail exactly or it reads as waviness.
@@ -670,7 +689,9 @@ void main(){
   // contour into colour capsules (the regular wavy scallops).
   float bax = 0.0, bay = 0.0;
   {
-    if (dmax < 0.15) {
+    if (thinAdmit) {
+      bax = 0.0; bay = 0.0;                  // thin-feature ink samples its own centre
+    } else if (dmax < 0.15) {
       bax = 0.0; bay = 0.0;                  // thin LINE feature / flat: on-ridge colour
     } else if (softRamp) {
       bax = 0.0; bay = 0.0;                  // SOFT RAMP: paint LOCAL colour (wsl=1 below), damp body
@@ -723,7 +744,9 @@ void main(){
       // GEOMETRIC STOPS — clean break, no segment emitted (mirror seed):
       //   edge-floor 0.10: the ridge died, the feature has ended -> :ridge
       //   bend-cos 0.90: |dot(field-dir, prev-step)| < 0.90 (~26deg/step) -> a :corner
-      if (q > 0 && detail) {
+      // Thin-feature ink fills an interior: it is not tracing a ridge, so it stops on
+      // colour change below, not on a ridge/corner test that cuts it off mid-glyph.
+      if (q > 0 && detail && !thinAdmit) {
         if (ev < 0.10) { reason = RSN_RIDGE; break; }
         if (abs(dx0*dxp + dy0*dyp) < 0.90) { reason = RSN_CORNER; break; }
       }
@@ -738,7 +761,7 @@ void main(){
         vec3 dcl = abs(cb - headBlur);
         dmx = max(dcl.r, max(dcl.g, dcl.b));
       }
-      bool chroma = (detail && q > 0 && dmx > 0.60);
+      bool chroma = (detail && q > 0 && dmx > (thinAdmit ? 0.35 : 0.60));
       if (q > 0) {
         if (chroma) fade = 0.0;                   // detail tiers: only the chroma backstop
         else if (!detail) {
@@ -749,10 +772,10 @@ void main(){
       // off ITS OWN placement map has left the feature, so lift. It reads the level's map
       // (the right signal); the old coherence-follow fade is removed (a gradient is
       // rank-1 = perfectly oriented, so coherence never separated a line from bokeh).
-      float mv = (liner && q > 0) ? mapAt(u_sharp[k], px, py) * gain : 1.0;
-      bool  lh = (liner && q > 0 && mv < 0.35 * th);
+      float mv = (liner && !thinAdmit && q > 0) ? mapAt(u_sharp[k], px, py) * gain : 1.0;
+      bool  lh = (liner && !thinAdmit && q > 0 && mv < 0.35 * th);
       if (lh) fade = 0.0;
-      else if (liner && q > 0 && mv < 0.7 * th) fade *= 0.5;
+      else if (liner && !thinAdmit && q > 0 && mv < 0.7 * th) fade *= 0.5;
       if (fade < 0.15) {
         reason = chroma ? RSN_CHROMA : (lh ? RSN_LH : RSN_DRIFT);
         break;                                   // brush lifted — emit nothing at this step
@@ -761,19 +784,25 @@ void main(){
       // (finalLen), so a corner-broken stroke still gets a full head->tail profile.
       if (phase == 1) {
         float tt = float(q) / float(max(1, finalLen - 1));
-        // END ROUNDING (mirror seed): full elongation in the body, circle at both ends
-        float endf = smoothstep(0.0, 0.25, tt) * smoothstep(0.0, 0.25, 1.0 - tt);
+        // END ROUNDING (mirror seed): full elongation in the body, circle at both ends.
+        // THIN-FEATURE ink also scales the whole profile down to a stouter cross-section
+        // so short chains fill the feature interior instead of leaving a wispy line.
+        float endf = smoothstep(0.0, 0.25, tt) * smoothstep(0.0, 0.25, 1.0 - tt)
+                   * (thinAdmit ? 0.35 : 1.0);
         float body = (liner ? clamp((ev - 0.25) / 0.45, 0.0, 1.0) : (0.4 + 0.6 * sgate))
                    * (softRamp ? 0.35 : 1.0);   // SOFT RAMP: a gradient has no meeting line
-        float lal2 = lal + max(0.0, 0.9 - lal) * body;
-        float hw = liner ? 0.8  + 0.2  * smoothstep(0.0, 0.18, tt)
+        float lal2 = thinAdmit ? 1.0 : (lal + max(0.0, 0.9 - lal) * body);
+        float hw = thinAdmit ? 0.92 + 0.08 * smoothstep(0.0, 0.18, tt)
+                 : liner ? 0.8  + 0.2  * smoothstep(0.0, 0.18, tt)
                          : 0.55 + 0.45 * smoothstep(0.0, 0.18, tt);
-        float ha = liner ? 0.75 + 0.25 * smoothstep(0.0, 0.15, tt)
+        float ha = thinAdmit ? 0.95 + 0.05 * smoothstep(0.0, 0.15, tt)
+                 : liner ? 0.75 + 0.25 * smoothstep(0.0, 0.15, tt)
                          : 0.5  + 0.5  * smoothstep(0.0, 0.15, tt);
-        // PRESSURE (mirror seed): per-stroke pressure curve, varied by the bend phase
-        float tailw = 0.30 + 0.30 * bph;
-        float taila = 0.50 + 0.30 * bph;
-        float sz = ssz2 * (1.0 - tailw * tt * sqrt(tt)) * hw;
+        // PRESSURE (mirror seed): per-stroke pressure curve, varied by the bend phase.
+        // Thin ink keeps a nearly full tail so short glyph chains stay dark.
+        float tailw = thinAdmit ? 0.12 : 0.30 + 0.30 * bph;
+        float taila = thinAdmit ? 0.24 : 0.50 + 0.30 * bph;
+        float sz = ssz2 * (1.0 - tailw * tt * sqrt(tt)) * hw * (thinAdmit ? 1.15 : 1.0);
         float al = lal2 * fade * (1.0 - taila * tt * tt) * ha;
         // DETAIL tiers RE-LOAD colour each segment (wsl=1): one brush-load per stroke is
         // right for a gestural mark, but at detail scale (~8px span) it drags the head's
@@ -790,7 +819,7 @@ void main(){
                         cpy + bay*(wsl < 1.0 ? 1.0 : 0.0) + wsl*(py - cpy),
                   sz, D, snoise, tnoise, al, hb, traw, tcap, 1.0 - melt, selong,
                   detail ? edgeRun(px, py, dx0, dy0, 2.0 * sz * 3.0) : 0.0,
-                  endf, segClip.x, segClip.y);
+                  endf, segClip.x, segClip.y, thinAdmit ? 1.0 : 0.0);
       }
       emitted++;
       // bend gated by coherence, physical size AND the wavelet edge map (mirror seed);

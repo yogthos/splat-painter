@@ -635,6 +635,10 @@
     (if (and (System/getenv "GA_PAINTER_LOOP_RENDER") (not solo) (not blits-below))
       (let [locs (:locs render)]
         (gl/gl-use-program (:program render))
+        (gl/gl-active-texture (+ gl/GL-TEXTURE0 2))
+        (gl/gl-bind-texture gl/GL-TEXTURE-2D (:blur fields))
+        (gl/gl-uniform-1i (:u_blurTex locs) 2)
+        (gl/gl-active-texture gl/GL-TEXTURE0)
         (gl/gl-uniform-1i (:u_splats locs) 0)
         (gl/gl-uniform-1i (:u_count locs) (int n))
         (gl/gl-uniform-2f (:u_viewport locs) (double vw) (double vh))
@@ -655,6 +659,10 @@
             layers  @layers-atom
             nlayers (clojure.core/count layers)]   ; `count` below is the shadowed splat count
         (gl/gl-use-program (:program quad))
+        (gl/gl-active-texture (+ gl/GL-TEXTURE0 2))
+        (gl/gl-bind-texture gl/GL-TEXTURE-2D (:blur fields))
+        (gl/gl-uniform-1i (:u_blurTex locs) 2)
+        (gl/gl-active-texture gl/GL-TEXTURE0)
         (gl/gl-uniform-1i (:u_splats locs) 0)
         (gl/gl-uniform-1i (:u_count locs) (int n))
         (gl/gl-uniform-2f (:u_viewport locs) (double vw) (double vh))

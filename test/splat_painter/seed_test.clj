@@ -2084,3 +2084,50 @@
     (is (< bw b0) "positive snoise leans warm (B down)")
     (is (< (Math/abs (- (det (mk 0.0)) (det (mk 0.5)))) 1e-9)
         "snoise no longer jitters size (size jitter lives at the seed)")))
+
+(deftest coverage-raw-specificity-fades-with-brush-size
+  ;; A 20px base daub centred on a 3px letter stroke must not stamp its raw pixel
+  ;; across the paper (that smeared dark clouds over text). Full weight up to 6px
+  ;; nominal, zero by 12px; the dominant blur is the coverage colour by construction.
+  (let [att @#'splat-painter.seed/coverage-att]
+    (is (== 1.0 (att 4.0)))
+    (is (== 1.0 (att 6.0)))
+    (is (pos? (double (att 7.5))))
+    (is (zero? (double (att 12.0))))
+    (is (zero? (double (att 20.48))))))
+
+(deftest thin-dark-line-admits-interior-strokes
+  (testing "the thin-feature signal is symmetric: a smooth DARK thin band on white
+            admits fine strokes into its interior just like the bright-bump case
+            (abs lum(bilateral)-lum(dominant) fires in both polarities). Text glyph
+            strokes are exactly this dark-on-light case."
+    (let [H 128 W 128 cx 64.0 sigma 1.5
+          bump (fn [col]
+                 (max 0.06 (* 0.94 (- 1.0 (Math/exp (- (/ (* (- col cx) (- col cx))
+                                                          (* 2.0 sigma sigma))))))))
+          pix (double-array (mapcat (fn [_row]
+                                      (mapcat (fn [col]
+                                                (let [g (double (bump col))] [g g g]))
+                                              (range W)))
+                                    (range H)))
+          img (fields/prepare {:height H :width W :channels 3 :pixels pix})
+          lum (fn [^doubles arr row col]
+                (let [b (* 3 (+ (* row W) col))]
+                  (+ (* 0.2126 (aget arr b)) (* 0.7152 (aget arr (inc b)))
+                     (* 0.0722 (aget arr (+ b 2))))))
+          lumc (fn [[r g b]] (+ (* 0.299 r) (* 0.587 g) (* 0.114 b)))
+          opts {:count 8000 :size 7.5 :variation 0.4 :detail 0.5 :stroke 2.0}]
+      (let [hp-on  (double (- (lum (:blur img) 64 64) (lum (:blur-heavy img) 64 64)))
+            hp-off (double (- (lum (:blur img) 64 112) (lum (:blur-heavy img) 64 112)))]
+        (is (and (neg? hp-on) (> (Math/abs hp-on) (* 3.0 (Math/abs hp-off))))
+            (str "dark-band signal must fire negative: hp-on " hp-on " vs bg " hp-off)))
+      (let [in-band-dark? (fn [s]
+                            (and (<= 60 (long (nth (:mean s) 1)) 68)
+                                 (< (lumc (:color s)) 0.5)))
+            n-on  (count (filter in-band-dark? (:splats (seed/splat-field img opts))))
+            n-off (count (filter in-band-dark?
+                          (:splats (with-redefs-fn {#'seed/thin-gain 0.0}
+                                     (fn [] (seed/splat-field img opts))))))]
+        (is (>= n-on (+ n-off 10))
+            (str "thin-dark admission added only " (- n-on n-off)
+                 " interior dark strokes (on " n-on ", off " n-off ")"))))))

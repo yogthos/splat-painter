@@ -49,16 +49,16 @@
 ;; thin directional hatch instead of painterly dabs.
 (def ^:private min-coh 0.28)
 
-;; THIN-BRIGHT admission gain (bd splat-painter-ws1). The placement maps are
-;; edge/detail-ENERGY, normalized — they light a thin bright feature's BOUNDARY
-;; and miss its INTERIOR, so the fine tier never fills the gap a fat base stroke
-;; leaves down a finger's middle. lum(bilateral) - lum(dominant-blur) is that
-;; "inside a thin bright shape" signal (the bilateral stays bright, the brush-sized
-;; dominant blur is pulled toward the surrounding dark); this scales it into the
-;; dithered admission probability at the gate. Fine tier only — it paints with the
-;; bright bilateral, so admitting it fills the gap with the right colour (broad/base
-;; paint with the dominant blur, which goes dark on a thin finger). Mirrored as the
-;; THIN_GAIN const in the generation shader (gen.clj); keep them equal.
+;; THIN-FEATURE admission gain. The placement maps are edge/detail-ENERGY,
+;; normalized — they light a thin feature's BOUNDARY and miss its INTERIOR, so
+;; the fine tier never fills the gap a fat base stroke leaves down a finger's
+;; middle, nor the dark core of a letter stroke on white. |lum(bilateral) -
+;; lum(dominant-blur)| is that interior signal in either polarity (the bilateral
+;; stays on the feature's own side, the brush-sized dominant blur is pulled toward
+;; the surrounding ground); this scales it into the dithered admission probability.
+;; Scale-matched to liner strokes so it fills the feature at its own width.
+;; Mirrored as the THIN_GAIN const in the generation shader (gen.clj); keep them
+;; equal.
 (def thin-gain 8.0)
 
 ;; deterministic per-stroke pseudo-random helpers
@@ -324,6 +324,18 @@
     traw
     (let [dens (double sharp-at)]
       (* (double traw) (- 1.0 (* 0.7 dens))))))
+(defn- coverage-att
+  "Size attenuation for a COVERAGE-tier stroke's raw-specificity weight. A brush
+   much larger than the detail it crosses must not stamp a single raw pixel across
+   its whole footprint — a 20px base daub centred on a 3px letter stroke smeared a
+   dark cloud over the paper. Full weight up to 6px nominal, zero by 12px, where the
+   dominant (heavy) blur is the correct colour source by construction. Mirrors the
+   GLSL smoothstep(6, 12, ssz * szf) in gen.clj."
+  [nominal-size]
+  (let [u (max 0.0 (min 1.0 (/ (- (double nominal-size) 6.0) 6.0)))
+        s (* u u (- 3.0 (* 2.0 u)))]
+    (- 1.0 s)))
+
 (defn- spec-cap
   "Ceiling on colour SPECIFICITY (the blur→raw blend t) by PHYSICAL stroke size —
    progressive colour refinement: a fat brush cannot place a pixel-specific highlight,
@@ -1330,21 +1342,35 @@
    contour — a bright/dark bead necklace along every silhouette).
    Returns [rows reason]; each row carries
    [x y size D sn tn alpha theta coherence hb hx hy traw tcap selong rcap
-    endf clip-dx clip-dy] for splat-field."
+    endf clip-dx clip-dy thin-ink] for splat-field."
   [nf dmap lvl {:keys [x y ssz D sn tn dirsign curvature stroke hd wd segs stepf bendf hb
-                      traw sgate blur-px iw ih lth melt mkind gainv blurd-px bph sideo selong]}]
+                      traw sgate blur-px iw ih lth melt mkind gainv blurd-px bph sideo selong
+                      tsz thin]}]
   (if (zero? (long lvl))
-    (let [[th coh] (sample-fields nf x y)]
+    (let [[th coh] (sample-fields nf x y)
+          tcap (if (<= (long lvl) 1)
+                 (* 0.60 (coverage-att (or tsz ssz)))
+                 (spec-cap lvl ssz))]
       ;; melted bokeh daubs ROUND OFF (coherence → 0 kills the elongation and pulls
       ;; the colour toward the smooth blur): an elongated needle on a soft gradient
       ;; always reads as a directional streak, however faithful its colour.
       ;; base tier returns the SAME [rows reason] shape as the traced branch — a bare
       ;; row vector here made the call site read one row as the whole row list.
-      [[[x y ssz D sn tn 1.0 th (* coh (- 1.0 (double melt))) hb x y traw (spec-cap lvl ssz) 0.0 0.0 1.0 0.0 0.0]] :base])
+      [[[x y ssz D sn tn 1.0 th (* coh (- 1.0 (double melt))) hb x y traw tcap 0.0 0.0 1.0 0.0 0.0 0.0]] :base])
     (let [          ;; the BAND tier is opaque by ROLE, like the coverage tiers: it exists
                     ;; to COVER the outward bleed, and a glaze alpha there just averages
                     ;; the bleed back in at the exact spot it is meant to replace.
                     efull (:efull dmap)
+                    tcap-row (if (<= (long lvl) 1)
+                               (* 0.60 (coverage-att (or tsz ssz)))
+                               (spec-cap lvl ssz))
+                    ;; THIN-FEATURE ink: a stroke admitted by the thin signal exists to
+                    ;; fill the feature's interior (dark letter stroke / bright finger),
+                    ;; not to dry out like a contour trace. Keep it full-strength and
+                    ;; stout so short chains actually cover the interior instead of
+                    ;; leaving a wispy line: near-opaque body, muted head/tail taper,
+                    ;; stouter cross-section (endf scaled down).
+                    thin-ink? (boolean thin)
                     ;; a ridge only earns a clip plane when it sits on a LIVE edge; a
                     ;; band seed that found no edge within the snap probe is offset from
                     ;; its own starting point, not a boundary, and clipping there would
@@ -1356,8 +1382,11 @@
                     lal  (if (pos? (double selong)) 1.0 (level-alpha lvl ssz))
           ;; fine strokes snap onto the edge ridge at the seed and after every step
           ;; (predictor: tangent step; corrector: ridge snap) — the stroke GLUES to
-          ;; the line it is painting instead of braiding beside it.
-          snap? (>= (long lvl) 2)
+          ;; the line it is painting instead of braiding beside it. THIN-FEATURE ink
+          ;; is the exception: it starts INSIDE a thin glyph/finger and must fill that
+          ;; interior, so it stays put instead of snapping to one of the two flanks
+          ;; and taking a side (which also leaves its ridge clip at zero).
+          snap? (and (>= (long lvl) 2) (not thin-ink?))
           ;; LINER discipline keys on the PHYSICAL stroke size, not the level index:
           ;; which level paints "fine detail" depends on the sliders (Mid at 0.6
           ;; makes levels 2-3 smaller than the lvl-4 liners at Fine 1.0). Any small
@@ -1481,6 +1510,7 @@
           ;;  • a crisp edge with no geometric side → the colour test, only at a genuine
           ;;    STEP edge (min dp dm < 0.3·dsides); else the on-ridge colour.
           [bax bay] (cond
+                      thin-ink? [0.0 0.0]
                       (< dsides 0.15) [0.0 0.0]
                       soft-ramp? [0.0 0.0]
                       (not (zero? (double side)))
@@ -1521,6 +1551,11 @@
                              ;; TURN-KILL fade — length now follows the feature — and apply to
                              ;; ALL detail tiers (lvl>=2), not just liners. (mirror gen.)
                              geo (cond
+                                   ;; thin-feature ink fills an interior: it is not
+                                   ;; tracing a ridge, so it stops on colour change,
+                                   ;; not on a ridge/corner test that cuts it off in
+                                   ;; the middle of a glyph stroke
+                                   thin-ink? nil
                                    (and detail? (pos? k) (< ev edge-floor)) :ridge
                                    (and detail? (pos? k) (< (Math/abs (+ (* dx0 dxp) (* dy0 dyp))) bend-cos)) :corner
                                    :else nil)]
@@ -1538,7 +1573,7 @@
                                        (let [[br bg bb] (sample-arr blurd-px iw ih (+ px bax) (+ py bay))]
                                          (max (Math/abs (- br hr)) (Math/abs (- bg hg)) (Math/abs (- bb hb0))))
                                        0.0)
-                                 chroma? (and detail? (pos? k) (> dmx runaway))
+                                 chroma? (and detail? (pos? k) (> dmx (if thin-ink? 0.35 runaway)))
                                  fade (cond (not (pos? k)) fade
                                             chroma? 0.0
                                             detail? fade
@@ -1551,10 +1586,12 @@
                                  ;; tensor coherence, which does NOT discriminate a line from a
                                  ;; gradient (a ramp is rank-1 = perfectly oriented), so the old
                                  ;; coherence-follow fade guard is removed.
-                                 mv  (if (and liner? (pos? k)) (* (map-at dmap mkind px py) (double gainv)) 1.0)
-                                 lh? (and liner? (pos? k) (< mv (* 0.35 (double lth))))
+                                 mv  (if (and liner? (not thin-ink?) (pos? k))
+                                       (* (map-at dmap mkind px py) (double gainv))
+                                       1.0)
+                                 lh? (and liner? (not thin-ink?) (pos? k) (< mv (* 0.35 (double lth))))
                                  fade (cond lh? 0.0
-                                            (and liner? (pos? k) (< mv (* 0.7 (double lth)))) (* fade 0.5)
+                                            (and liner? (not thin-ink?) (pos? k) (< mv (* 0.7 (double lth)))) (* fade 0.5)
                                             :else fade)]
                              (if (< fade 0.15)
                                [acc (cond chroma? :chroma lh? :line-hold :else :drift)]
@@ -1611,19 +1648,28 @@
                                  ;; toward a circle at both ends of the chain, so the tips
                                  ;; read as rounded brush caps instead of pointed leaves.
                                  ;; Full elongation in the body; 0 at tt=0 and tt=1.
+                                 ;; Thin-feature ink also scales the whole profile down to
+                                 ;; a stouter cross-section so it fills the feature width.
                                  endf (* (let [u (min 1.0 (/ tt 0.25)) s (* u u (- 3.0 (* 2.0 u)))] s)
-                                         (let [u (min 1.0 (/ (- 1.0 tt) 0.25)) s (* u u (- 3.0 (* 2.0 u)))] s))
+                                         (let [u (min 1.0 (/ (- 1.0 tt) 0.25)) s (* u u (- 3.0 (* 2.0 u)))] s)
+                                         (if thin-ink? 0.35 1.0))
                                  hw (let [u (min 1.0 (/ tt 0.18)) s (* u u (- 3.0 (* 2.0 u)))]
-                                      (if liner? (+ 0.8 (* 0.2 s)) (+ 0.55 (* 0.45 s))))
+                                      (cond thin-ink? (+ 0.92 (* 0.08 s))
+                                            liner?     (+ 0.8 (* 0.2 s))
+                                            :else      (+ 0.55 (* 0.45 s))))
                                  ha (let [u (min 1.0 (/ tt 0.15)) s (* u u (- 3.0 (* 2.0 u)))]
-                                      (if liner? (+ 0.75 (* 0.25 s)) (+ 0.5 (* 0.5 s))))
+                                      (cond thin-ink? (+ 0.95 (* 0.05 s))
+                                            liner?     (+ 0.75 (* 0.25 s))
+                                            :else      (+ 0.5 (* 0.5 s))))
                                  ;; PRESSURE: each stroke gets its own pressure curve
                                  ;; (mean 0.45 width / 0.65 alpha tail shrink, modulated
-                                 ;; by the seed phase so strokes stay varied).
-                                 tailw (+ 0.30 (* 0.30 (double bph)))
-                                 taila (+ 0.50 (* 0.30 (double bph)))
-                                 sz (* ssz (- 1.0 (* tailw tt (Math/sqrt tt))) hw)
-                                 al (* lal2 fadep (- 1.0 (* taila tt tt)) ha)
+                                 ;; by the seed phase so strokes stay varied). Thin ink
+                                 ;; keeps a nearly full tail so short glyph chains stay dark.
+                                 tailw (if thin-ink? 0.12 (+ 0.30 (* 0.30 (double bph))))
+                                 taila (if thin-ink? 0.24 (+ 0.50 (* 0.30 (double bph))))
+                                 sz (* ssz (- 1.0 (* tailw tt (Math/sqrt tt))) hw
+                                        (if thin-ink? 1.15 1.0))
+                                 al (* (if thin-ink? 1.0 lal2) fadep (- 1.0 (* taila tt tt)) ha)
                                  ;; DETAIL tiers RE-LOAD colour each segment (wsl=1): one
                                  ;; brush-load per stroke is right for a gestural mark, but
                                  ;; at detail scale (ssz~2.2, ~4 segs = 8px) it drags the
@@ -1641,7 +1687,7 @@
                                  oby (* (double bay) (double (if (< wsl 1.0) 1.0 0.0)))
                                  cxs (+ cx0 obx (* wsl (- (double px) (double cx0))))
                                  cys (+ cy0 oby (* wsl (- (double py) (double cy0))))]
-                             [px py sz D0 sn0 tn0 al th chb hb cxs cys traw (spec-cap lvl ssz) selong (if detail? 1.0 0.0) endf cdx cdy]))
+                             [px py sz D0 sn0 tn0 al th chb hb cxs cys traw tcap-row selong (if detail? 1.0 0.0) endf cdx cdy (if thin-ink? 1.0 0.0)]))
                          pre-records)]
           [rows reason])))))
 
@@ -1844,16 +1890,23 @@
                             ;; a map oscillating around it dashes contours into beads.
                             dv (map-at dmap map-kind cx cy)
                             thd (* th (+ 0.75 (* 0.5 (hash01 (+ (* i 43) lvl) j 19))))
-                            ;; THIN-BRIGHT admission (mirror gen GS, see thin-gain): the
-                            ;; fine tier's detail map is silent inside a thin bright shape,
-                            ;; so admit it where lum(bilateral) - lum(dominant) fires. The
-                            ;; dither turns the knife edge into a density ramp.
+                            ;; THIN-FEATURE admission (mirror gen GS, see thin-gain): the
+                            ;; fine tier's detail map is silent inside a thin shape — a
+                            ;; bright finger on dark or the dark stroke of a letter on
+                            ;; white — so admit it where bilateral and dominant blur
+                            ;; disagree, in EITHER polarity (abs lum difference). The
+                            ;; dither turns the knife edge into a density ramp. Scale-
+                            ;; matched: only liner-scale strokes (ssz < 3.5) fill a thin
+                            ;; feature; a fat stroke would blob across it.
                             tbrgb (sample-arr blur-px iw ih cx cy)
                             thrgb (sample-arr blurh-px iw ih cx cy)
-                            thp (* thin-gain
-                                   (- (+ (* 0.2126 (nth tbrgb 0)) (* 0.7152 (nth tbrgb 1)) (* 0.0722 (nth tbrgb 2)))
-                                      (+ (* 0.2126 (nth thrgb 0)) (* 0.7152 (nth thrgb 1)) (* 0.0722 (nth thrgb 2)))))
-                            thin-admit? (and (== (long lvl) 2)
+                            tlum (+ (* 0.2126 (nth tbrgb 0)) (* 0.7152 (nth tbrgb 1)) (* 0.0722 (nth tbrgb 2)))
+                            hlum (+ (* 0.2126 (nth thrgb 0)) (* 0.7152 (nth thrgb 1)) (* 0.0722 (nth thrgb 2)))
+                            thp (* thin-gain (Math/abs (- tlum hlum)))
+                            ;; The edge-band overlay owns silhouettes, not thin-feature
+                            ;; interiors: exclude it (:selong > 0 marks the band slot).
+                            thin-admit? (and (liner-scale? lvl ssz)
+                                             (not (pos? (double (or selong 0.0))))
                                              (< (hash01 (+ (* i 59) lvl) j 59) thp))
                             ;; SUBDIVISION (broad/mid tiers only): skip if the next-finer
                             ;; level (previous entry — levels are finest-first) claims
@@ -1964,6 +2017,8 @@
                                                                                               {:x (max 0.0 (min hd x2)) :y (max 0.0 (min wd y2))
                                                                                                :ssz cssz
                                                                                                :D D :sn sn0 :tn tn :dirsign ds
+                                                                                               :tsz (* (double ssz) (double szf))
+                                                                                               :thin thin-admit?
                                                                                                :curvature curvature :stroke stroke :hd hd :wd wd
                                                                                                :segs segs :stepf stepf :bendf bendf
                                                                                                :hb (if (<= (long lvl) 1) 1.0 0.0)
@@ -2114,6 +2169,18 @@
      (min 1.0 (max 0.0 (bl coh)))]))
 
 ;; helpers (unchanged)
+
+(defn- sample-arr-near
+  "Nearest-texel [r g b] from a flat H*W*3 double-array at grid (x,y) — the
+   thin-feature colour sample. Bilinear sampling a 1-2px glyph/wire mixes in its
+   white ground and paints a grey stroke; nearest keeps the feature's own colour
+   and the ground-match clip then confines it to the feature mask."
+  [^doubles arr width height x y]
+  (let [W (long width) H (long height)
+        r (max 0 (min (dec H) (long (Math/round (double x)))))
+        c (max 0 (min (dec W) (long (Math/round (double y)))))
+        b (* 3 (+ (* r W) c))]
+    [(aget arr b) (aget arr (+ b 1)) (aget arr (+ b 2))]))
 
 (defn- sample-arr
   "Bilinear [r g b] from a flat H*W*3 double-array at grid (x,y) (x=row, y=col),
@@ -2271,10 +2338,12 @@
         ;; tracing); hand off to the pure `splat-record` math shared with the GPU.
         splats     (vec
                      (for [[x y csz dlev sn tn alpha theta coherence hb hx hy traw tcap selong rcapf
-                            endf cdx cdy] segments
-                           :let [bilat-rgb (sample-arr blur-px width height hx hy)
+                            endf cdx cdy thinf] segments
+                           :let [near? (pos? (double (or thinf 0.0)))
+                                 smp (if near? sample-arr-near sample-arr)
+                                 bilat-rgb (smp blur-px width height hx hy)
                                  blur-rgb  (if (and hb (pos? (double hb)))
-                                             (sample-arr blurh-px width height hx hy)
+                                             (smp blurh-px width height hx hy)
                                              bilat-rgb)
                                  ;; REGION-CONSISTENCY clamp: the bilateral DEFINES the
                                  ;; region, and raw specificity is only trusted when it
@@ -2288,7 +2357,7 @@
                                  ;; the high raw weight the per-level floor (0.45–0.85)
                                  ;; otherwise gives it.
                                  [bcr bcg bcb] bilat-rgb
-                                 [rr rg rb]   (sample-arr raw-px width height hx hy)
+                                 [rr rg rb]   (smp raw-px width height hx hy)
                                  d (max (Math/abs (- rr bcr)) (Math/abs (- rg bcg)) (Math/abs (- rb bcb)))
                                  ;; SIZE-AWARE region-consistency clamp (mirror gen/emitSplat):
                                  ;; off at <=1.5px, full by 4.5px — a 1-2px dab's raw sample

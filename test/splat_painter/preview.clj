@@ -25,6 +25,7 @@
         opacity (double opacity)
         acc (double-array (* H W 3))
         T   (double-array (* H W))
+        ^doubles blur-px (:blur img)
         b0 (double (nth background 0)) b1 (double (nth background 1)) b2 (double (nth background 2))]
     (dotimes [i (* H W)] (aset T i 1.0))
     (println (format "%dx%d  %d splats  size %.1f  sig %.1f..%.1f" W H (count splats) size sig-min sig-max))
@@ -57,8 +58,14 @@
                                           u (max 0.0 (min 1.0 (/ (+ sd 0.5) 1.0)))]
                                       (* u u (- 3.0 (* 2.0 u)))))
                              1.0)
-                        a (* A opacity (Math/exp (- (Math/pow pdf hard))) cf)
                         i (+ (* x W) y)
+                        gb (* 3 i)
+                        gdc (max (Math/abs (- (aget blur-px gb) cr))
+                                 (Math/abs (- (aget blur-px (+ gb 1)) cg))
+                                 (Math/abs (- (aget blur-px (+ gb 2)) cb)))
+                        gu (max 0.0 (min 1.0 (/ (- gdc 0.20) 0.24)))
+                        gs (* gu gu (- 3.0 (* 2.0 gu)))
+                        a (* A opacity (Math/exp (- (Math/pow pdf hard))) cf (- 1.0 gs))
                         t (aget T i)
                         wa (* t a)
                         b (* 3 i)]

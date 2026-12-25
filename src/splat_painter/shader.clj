@@ -175,6 +175,7 @@ uniform int  u_count;
 uniform vec2 u_viewport;
 uniform vec2 u_image;
 uniform vec3 u_bg;
+uniform sampler2D u_blurTex;     // source bilateral ground: a stroke's paint stops where it disagrees
 uniform float u_opacity;
 uniform float u_hard_sharp;
 uniform float u_hard_soft;
@@ -228,6 +229,15 @@ void main(){
       clipF = 1.0 - smoothstep(-0.5, 0.5, sd);
     }
     float a = t2.x * u_opacity * exp(-pow(pdf, hardness)) * clipF;
+    // GROUND MATCH: stop a stroke's paint where its colour disagrees with the source
+    // region under the fragment (black ink cannot spill onto white paper; white paint
+    // cannot smear into a letter). Bilateral keeps region colour across edges.
+    ivec2 gsz = textureSize(u_blurTex, 0);
+    ivec2 gip = clamp(ivec2(int(floor(y + 0.5)), int(floor(x + 0.5))),
+                      ivec2(0), gsz - ivec2(1));
+    vec3 ground = texelFetch(u_blurTex, gip, 0).rgb;
+    float gdc = max(abs(ground.r - t1.y), max(abs(ground.g - t1.z), abs(ground.b - t1.w)));
+    a *= 1.0 - smoothstep(0.20, 0.44, gdc);
     float wa = T * a;
     acc += wa * t1.yzw;
     T *= (1.0 - a);
@@ -359,6 +369,7 @@ uniform float u_opacity;
 uniform float u_tex_streak;      // bristle tonal-streak amount (0 = off)
 uniform float u_tex_grain;       // canvas-grain brightness+chroma amount (0 = off)
 uniform float u_tex_edge;        // edge-raggedness amount (0 = clean ellipse)
+uniform sampler2D u_blurTex;     // source bilateral ground for the colour-match clip
 out vec4 frag;
 
 // hash-without-sine (Dave Hoskins) + bilinear value noise — no trig, no loops, no
@@ -421,14 +432,16 @@ void main(){
   float gn = vnoise(vec2(acrossG, alongG) * 0.5 * fscale + seed * 1.7)        - 0.5;
   float gs = vnoise(vec2(acrossG, alongG) * 0.5 * fscale + seed * 1.7 + 19.0) - 0.5;
 
-  // ragged edge: only ever scales pdf, so it is invisible at the core (pdf≈0) and
-  // grows toward the shoulder where the contour actually reads. v_edge is 0 on the
-  // base coverage strokes (see the vertex shader) so they stay solid. It bites
-  // OUTWARD freely but only LIGHTLY inward — a full inward carve on a ~2px liner
-  // beads it into dashes, so damp the shrink side. Dry tails break up more.
+  // RAGGED EDGE: bristle tracks along the drag get different reach (comb near 1
+  // extends the contour past the clean ellipse, comb near 0 pulls it inward) and
+  // bristle gaps notch the shoulder's alpha. Both are coherent in image space, so
+  // overlapping segments agree on the same tufts instead of averaging them back to
+  // a clean ellipse (why the old pdf-only nudge measured as doing nothing). Core is
+  // untouched, v_edge is 0 on base coverage strokes, and dry tails break up more.
   float edgeAmt = min(1.0, v_edge * (0.75 + 0.85 * dry));
-  float esf = (rag < 0.0) ? rag : rag * 0.35;
-  float pdf = max(pdf0 * (1.0 + edgeAmt * 2.4 * esf), 0.0);
+  float comb = clamp(rag * 3.0 + 0.5, 0.0, 1.0);     // 0 = gap, 1 = bristle tip
+  float reach = 1.0 + edgeAmt * 0.80 * (2.0 * comb - 1.0);
+  float pdf = max(pdf0 / max(reach * reach, 0.12), 0.0);
   // RIDGE CLIP (mirror fs-src-buf): stop a one-sided stroke at its ridge line
   float clipLen = length(v_clip);
   float clipF = 1.0;
@@ -437,10 +450,22 @@ void main(){
     clipF = 1.0 - smoothstep(-0.5, 0.5, sd);
   }
   float a = v_alpha * u_opacity * exp(-pow(pdf, v_hard)) * clipF;
-  // non-uniform contour: bristle gaps erode the SHOULDER (never the core) so the
+  // GROUND MATCH (mirror fs-src-buf): a stroke's paint stops where its own colour
+  // disagrees with the source region under the fragment. Text letters keep their
+  // black inside the glyph and white outside; a base daub cannot smear across a
+  // silhouette. The bilateral field is edge-preserving, so within one region the
+  // ground stays the stroke's colour (the per-stroke tone/temperature jitter is
+  // inside the 0.20 threshold).
+  ivec2 gsz = textureSize(u_blurTex, 0);
+  ivec2 gip = clamp(ivec2(int(floor(imgpos.y + 0.5)), int(floor(imgpos.x + 0.5))),
+                    ivec2(0), gsz - ivec2(1));
+  vec3 ground = texelFetch(u_blurTex, gip, 0).rgb;
+  float gdc = max(abs(ground.r - v_color.r), max(abs(ground.g - v_color.g), abs(ground.b - v_color.b)));
+  a *= 1.0 - smoothstep(0.20, 0.44, gdc);
+  // non-uniform contour: bristle gaps notch the SHOULDER (never the core) so the
   // stroke edge reads as ragged bristle tips rather than a clean ellipse.
-  float gap = max(0.0, -rag);
-  a *= clamp(1.0 - edgeAmt * 2.2 * gap * smoothstep(0.18, 1.3, pdf0), 0.1, 1.0);
+  float notch = 1.0 - smoothstep(0.25, 0.70, comb);
+  a *= clamp(1.0 - edgeAmt * 1.15 * notch * smoothstep(0.08, 0.55, pdf0), 0.05, 1.0);
 
   // texture catches the LIGHT: bristle marks and tooth show in lit passages, not the
   // dark underlayers — gate by the stroke's own luminance so shadows stay smooth.
@@ -523,7 +548,8 @@ void main(){
             :u_sig_max    (gl/gl-get-uniform-location prog "u_sig_max")
             :u_tex_streak (gl/gl-get-uniform-location prog "u_tex_streak")
             :u_tex_grain  (gl/gl-get-uniform-location prog "u_tex_grain")
-            :u_tex_edge   (gl/gl-get-uniform-location prog "u_tex_edge")}}))
+            :u_tex_edge   (gl/gl-get-uniform-location prog "u_tex_edge")
+            :u_blurTex    (gl/gl-get-uniform-location prog "u_blurTex")}}))
 
 (defn build-program-blit
   "Compile + link the attribute-less layer blit (needs a current GL context).
@@ -838,7 +864,8 @@ void main(){
    :u_hard_sharp (gl/gl-get-uniform-location prog "u_hard_sharp")
    :u_hard_soft  (gl/gl-get-uniform-location prog "u_hard_soft")
    :u_sig_min    (gl/gl-get-uniform-location prog "u_sig_min")
-   :u_sig_max    (gl/gl-get-uniform-location prog "u_sig_max")})
+   :u_sig_max    (gl/gl-get-uniform-location prog "u_sig_max")
+   :u_blurTex    (gl/gl-get-uniform-location prog "u_blurTex")})
 
 (defn build-program-buf
   "Compile + link the samplerBuffer render variant (needs a current GL context).
