@@ -45,6 +45,21 @@ fully covers the image to ensure there are no gaps by construction. Then, each f
 adds progressive details where its scale-matched detail map says so.
 The broad tiers subdivide, while medium layers overlap and mix. Fine seeds trace brush strokes along the edge tangent as chains of tapered gaussian segments. Ridge-snapping keeps each stroke's colour on its own side of the edge, so it fades out like a drying brush. Mid levels make short translucent glazes, and the finest levels are impasto liner strokes, long thin lines a couple of pixels wide that follow contours from the orientation field.
 
+Strokes are modelled as pressure-driven brush marks: each chain tapers in size and
+alpha along its own pressure curve, rounds off at both ends instead of ending in
+points, and carries a ridge clip plane so a one-sided stroke stops at the silhouette
+instead of feathering its paint across it. The render shader also clips each splat's
+paint where its colour disagrees with the source region under it (so black ink cannot
+spill onto white paper and white underpaint cannot smear across a silhouette). Thin
+features — a dark letter stroke on white, a bright finger on dark — get full-strength,
+scale-matched ink strokes admitted by the bilateral-vs-dominant difference signal, so
+glyph and line interiors fill cleanly. Continuous stroke-aligned bristle streaks,
+canvas tooth and pressure-dependent ragged edges (bristle tracks with different reach
+and notched shoulders; drier, lower-alpha tails break up more) are seeded in image
+space at low, paint-drag frequencies so overlapping segments agree on smooth marks,
+and gated by subjectness so detailed subjects get the brush texture while flat bokeh
+stays smooth.
+
 ## Run
 
 ```sh
@@ -86,6 +101,10 @@ Sliders (live):
 - **Cut-in**, edge-band tier strength: restates silhouettes from their own sides, so
   a coat or hair against an out-of-focus background loses its grey fringe. 0 turns it
   off. The effect saturates around 1.0 (the default)
+- **Streak / Grain / EdgeTex**, render-time brush texture: smooth bristle tonal
+  grooves along the drag, canvas-tooth brightness/chroma mottle, and ragged bristle
+  break-up of stroke contours (0 = clean ellipse). Detail-gated: flat background
+  regions keep only a trace of texture
 
 ## Test & check
 
@@ -233,7 +252,8 @@ second radius, no rotate), a rotated one is `translate()rotate()` rather than a
 `rotate()` that repeats the centre three times, and numbers drop their leading zero.
 That is about 10% before any splat is pruned.
 
-An export is the painting's GEOMETRY and COLOUR. Lift and Brightness come along —
+An export is the painting's GEOMETRY and COLOUR (the per-stroke ridge clip that stops a
+one-sided stroke at a silhouette is not reproduced). Lift and Brightness come along —
 both are per-channel point operations on the composite, so they are exactly one
 `feComponentTransfer` gamma and one linear over the whole picture, which costs one
 offscreen surface rather than one per element. Sharpen and Antialias do not: both gate

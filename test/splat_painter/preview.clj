@@ -25,12 +25,14 @@
         opacity (double opacity)
         acc (double-array (* H W 3))
         T   (double-array (* H W))
+        ^doubles blur-px (:blur img)
         b0 (double (nth background 0)) b1 (double (nth background 1)) b2 (double (nth background 2))]
     (dotimes [i (* H W)] (aset T i 1.0))
     (println (format "%dx%d  %d splats  size %.1f  sig %.1f..%.1f" W H (count splats) size sig-min sig-max))
-    (doseq [{:keys [mean cov color alpha]} splats]
+    (doseq [{:keys [mean cov color alpha clip]} splats]
       (let [mx (double (nth mean 0)) my (double (nth mean 1))
             A  (double (or alpha 1.0))
+            cdx (double (or (first clip) 0.0)) cdy (double (or (second clip) 0.0))
             c00 (double (nth cov 0)) c01 (double (nth cov 1)) c11 (double (nth cov 3))
             det (max (- (* c00 c11) (* c01 c01)) 1e-8)
             p00 (/ c11 det) p11 (/ c00 det) cross (/ (* -2.0 c01) det)
@@ -50,8 +52,20 @@
                 (when (<= y y1)
                   (let [dy (- (double y) my)
                         pdf (* 0.5 (+ (* p00 dx dx) (* cross dx dy) (* p11 dy dy)))
-                        a (* A opacity (Math/exp (- (Math/pow pdf hard))))
+                        cl (Math/sqrt (+ (* cdx cdx) (* cdy cdy)))
+                        cf (if (> cl 1e-4)
+                             (- 1.0 (let [sd (/ (- (+ (* dx cdx) (* dy cdy)) (+ (* cdx cdx) (* cdy cdy))) cl)
+                                          u (max 0.0 (min 1.0 (/ (+ sd 0.5) 1.0)))]
+                                      (* u u (- 3.0 (* 2.0 u)))))
+                             1.0)
                         i (+ (* x W) y)
+                        gb (* 3 i)
+                        gdc (max (Math/abs (- (aget blur-px gb) cr))
+                                 (Math/abs (- (aget blur-px (+ gb 1)) cg))
+                                 (Math/abs (- (aget blur-px (+ gb 2)) cb)))
+                        gu (max 0.0 (min 1.0 (/ (- gdc 0.20) 0.24)))
+                        gs (* gu gu (- 3.0 (* 2.0 gu)))
+                        a (* A opacity (Math/exp (- (Math/pow pdf hard))) cf (- 1.0 gs))
                         t (aget T i)
                         wa (* t a)
                         b (* 3 i)]

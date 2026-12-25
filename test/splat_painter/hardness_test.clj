@@ -72,8 +72,8 @@
       (is (== 0.25 (nth p 9)) "first splat's detail")
       (is (== 0.8 (nth p 20)))
       (is (== 1.0 (nth p 21)) "second splat's detail")
-      ;; the two remaining slots stay zero -- the next feature to need a per-splat
-      ;; float takes them, and a stale non-zero here would be read as data.
+      ;; slots 10/11 carry the ridge clip vector; a splat with no clip writes zeros so a
+      ;; stale non-zero there is never read as a clip plane.
       (is (== 0.0 (nth p 10)))
       (is (== 0.0 (nth p 11)))))
   (testing "a splat with no :detail packs as fully detailed"

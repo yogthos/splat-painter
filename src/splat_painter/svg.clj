@@ -31,10 +31,11 @@
    benchmark. Per-splat alpha is exact; only the colour is quantized.
 
    NOT REPRODUCED. The app's look also carries a bristle-texture term in the
-   fragment shader (streak/grain/ragged edge) and a final sharpen pass over the
-   composite. Neither has a per-element SVG equivalent that survives the element
-   count, so an export is the painting's GEOMETRY and COLOUR, not a pixel match of
-   the pane. See `splat-painter.svgout` for the side-by-side."
+   fragment shader (streak/grain/ragged edge), the per-stroke ridge and ground-match
+   clip planes (a one-sided stroke stopping at a silhouette), and a final sharpen
+   pass over the composite. None has a per-element SVG equivalent that survives the
+   element count, so an export is the painting's GEOMETRY and COLOUR, not a pixel
+   match of the pane. See `splat-painter.svgout` for the side-by-side."
   (:require [clojure.string :as str]
             [splat-painter.shader :as shader]))
 

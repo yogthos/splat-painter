@@ -4,6 +4,7 @@
    be varied from a script. Curvature had no override, which is how the gap surfaced."
   (:require [clojure.test :refer [deftest is testing]]
             [jolt.ffi :as ffi]
+            [glimmer-gl.gtk :as glx]
             [splat-painter.core :as core]))
 
 (ffi/defcfn c-setenv   "setenv"   [:string :string :int] :int)
@@ -116,3 +117,47 @@
       (doseq [a @#'core/settings-atoms]
         (is (contains? (set (map deref covered)) a)
             "settings-atoms entry with no GA_PAINTER_* override")))))
+
+(deftest open-dialog-can-be-reopened-safely
+  ;; Regression: a second Open Image… must not replace/free the first async callback
+  ;; (GTK may still be finishing with it) and must only unref the old dialog on the
+  ;; NEXT open, never from inside the dialog's own callback.
+  (let [cb-atom    #'core/open-cb-atom
+        dlg-atom   #'core/open-dialog-atom
+        area-orig  @core/area-atom
+        cb-orig    @@cb-atom
+        dlg-orig   @@dlg-atom
+        cbs        (atom [])
+        dialogs    (atom [])
+        unrefd     (atom [])]
+    (try
+      (reset! @cb-atom nil)
+      (reset! @dlg-atom nil)
+      (reset! core/area-atom :dummy-area)
+      (with-redefs-fn
+        {#'core/gtk-file-dialog-new
+         (fn []
+           (let [p (str "dialog-" (inc (count @dialogs)))]
+             (swap! dialogs conj p) p))
+         #'core/gtk-file-dialog-set-title (fn [_ _] nil)
+         #'core/g-object-unref (fn [p] (swap! unrefd conj p))
+         #'core/gtk-file-dialog-open
+         (fn [_ _ _ cb _] (swap! cbs conj cb))
+         #'glx/gtk-widget-get-root (fn [_] "root")}
+        (fn []
+          (#'core/open-image-dialog!)
+          (is (= ["dialog-1"] @dialogs))
+          (is (some? @@cb-atom))
+          (is (= [@@cb-atom] @cbs))
+          (let [first-cb @@cb-atom]
+            (is (empty? @unrefd) "first dialog stays alive until the next open")
+            (#'core/open-image-dialog!)
+            (is (= ["dialog-1" "dialog-2"] @dialogs))
+            (is (= [first-cb first-cb] @cbs)
+                "the same retained callback is reused for the second dialog")
+            (is (= ["dialog-1"] @unrefd)
+                "only the superseded dialog is released"))))
+      (finally
+        (reset! core/area-atom area-orig)
+        (reset! @cb-atom cb-orig)
+        (reset! @dlg-atom dlg-orig)))))

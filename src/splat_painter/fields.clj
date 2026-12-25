@@ -61,7 +61,8 @@
         ;; density channels by how far that composite still is from the original
         ;; photograph. Nil on a first pass (no :original), and then this is identity —
         ;; see splat-painter.residual for why it only ever boosts.
-        dmap0  @detail
+        dmap0  (let [ef @efull]
+                 (assoc @detail :efull ef))
         dmap   (if-let [w (residual/weights-for img0 (:h dmap0) (:w dmap0))]
                  (residual/aimed-dmap dmap0 w)
                  dmap0)]

@@ -1132,7 +1132,8 @@ void main(){
         [noise noise0] (noise-fields! ctx progs (:eigen tensor) (:flow tensor)
                                       perm Wt Ht W H)
         blur   (bilateral-blur! ctx progs src (new-target W H) W H 3)
-        drift  (box-blur! ctx progs src (new-target W H) (new-scratch W H) W H 2)
+        drift-tmp (new-scratch W H)
+        drift  (box-blur! ctx progs src (new-target W H) drift-tmp W H 2)
         heavy  (dominant-blur! ctx progs src (new-target W H) W H (heavy-radius H))
         ;; pixel-scale edge strength into raw's unused alpha — the signal every
         ;; placement map is too smoothed to carry
@@ -1167,7 +1168,7 @@ void main(){
     ;; NOT (:subject pm) — it is returned as :subject and outlives this call
     (free-textures! [(:eigen tensor) (:flow tensor) (:tensor tensor)
                      (:detail pm) (:sharp pm) (:mid pm) (:edge pm)
-                     g2 gstat2 src])
+                     g2 gstat2 src drift-tmp])
     ;; the caller is mid-draw; give back the viewport the passes trampled
     (restore-viewport! ctx)
     {:detail packed :subject (:subject pm) :noise noise :noise-swirl0 noise0
